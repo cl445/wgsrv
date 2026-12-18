@@ -144,7 +144,7 @@ register_peer() {
     if raw=$(printf '%s\nName: %s\nPublicKey: %s\nKemKey: %s\n\n' \
         "$PROTOCOL" "$PEER_NAME" "$PUBLIC_KEY" \
         "$(openssl base64 -A -in "$KEM_DIR/kem.pub.der")" |
-        timeout 30 nc "$HOST" "$PORT" 2>"$err_file"); then
+        timeout 300 nc "$HOST" "$PORT" 2>"$err_file"); then
         :
     else
         nc_status=$?

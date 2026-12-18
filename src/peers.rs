@@ -6,9 +6,9 @@ use ipnetwork::IpNetwork;
 use itertools::Itertools;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::net::{SocketAddr, TcpListener};
-use std::time::SystemTime;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::{Duration, Instant, SystemTime};
 use termion::color;
 use wireguard_control::{Backend, Device, DeviceUpdate, Key, PeerConfigBuilder};
 
@@ -20,6 +20,9 @@ const MANUAL_REQUEST_END: &str = "-----END WGSRV-PQ/1 CLIENT REQUEST-----";
 const MANUAL_CONFIG_BEGIN: &str = "-----BEGIN WGSRV-PQ/1 CLIENT CONFIG-----";
 const MANUAL_CONFIG_END: &str = "-----END WGSRV-PQ/1 CLIENT CONFIG-----";
 const MAX_REQUEST_HEADERS: usize = 16;
+const MAX_REQUEST_BYTES: u64 = 8 * 1024;
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
+const CONFIRMATION_DEADLINE: Duration = Duration::from_secs(240);
 const PRESHARED_KEY_PLACEHOLDER: &str = "PRESHARED_KEY";
 
 #[derive(Subcommand)]
@@ -418,65 +421,133 @@ fn register_tcp(
     listen: SocketAddr,
     use_preshared_key: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let network = settings
+    settings
         .networks
-        .get_mut(&network_name)
+        .get(&network_name)
         .ok_or("Unknown network")?;
     let listener = TcpListener::bind(listen)?;
     println!("Waiting for peer to connect...");
-    match listener.accept() {
-        Ok((socket, _addr)) => {
-            println!("Peer connected");
-            let mut reader = BufReader::new(socket.try_clone()?);
-
-            let request = read_tcp_request(&mut reader)?;
-            let peer = prepare_peer(network, request.peer_name, request.public_key)?;
-
-            confirm_peer_registration(&peer)?;
-
-            let server_public_key = network.private_key.get_public();
-            let exchange = kem::server_exchange(
-                &peer.public_key,
-                &request.kem_key,
-                &server_public_key,
-                use_preshared_key,
-            );
-            println!("Verification code: {}", exchange.verification_code);
-            println!(
-                "The client must show the same code. If it does not, delete peer {} again.",
-                peer.name
-            );
-            let response_header = if exchange.ciphertext.is_empty() {
-                format!("{PROTOCOL}\n\n")
-            } else {
-                format!(
-                    "{PROTOCOL}\nKemCiphertext: {}\n\n",
-                    kem::encode_ciphertext(&exchange.ciphertext)
-                )
-            };
-            let preshared_key = exchange.preshared_key;
-            let preshared_key_for_client =
-                preshared_key.as_ref().map(|_| PRESHARED_KEY_PLACEHOLDER);
-
-            let config = render_client_config(
-                &peer.ip4,
-                &peer.ip6,
-                &server_public_key,
-                &IpNetwork::V4(network.net4),
-                &IpNetwork::V6(network.net6),
-                network.port,
-                preshared_key_for_client,
-            );
-            let mut writer = BufWriter::new(socket.try_clone()?);
-            writer.write_all(response_header.as_bytes())?;
-            writer.write_all(config.as_bytes())?;
-            writer.flush()?;
-
-            apply_peer(&network_name, network, peer, preshared_key)?;
-            settings.persist()
+    loop {
+        let (socket, addr) = listener.accept()?;
+        let connected_at = Instant::now();
+        println!("Peer connected from {}", addr);
+        match read_tcp_request_from(&socket) {
+            Ok(request) => {
+                return register_tcp_peer(
+                    &mut settings,
+                    &network_name,
+                    socket,
+                    request,
+                    connected_at,
+                    use_preshared_key,
+                );
+            }
+            Err(e) => println!("Ignoring connection from {}: {}", addr, e),
         }
-        Err(e) => Err(e.into()),
     }
+}
+
+fn read_tcp_request_from(socket: &TcpStream) -> Result<TcpClientRequest, Box<dyn Error>> {
+    socket.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+    socket.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+    let mut reader = BufReader::new(socket.try_clone()?.take(MAX_REQUEST_BYTES));
+    read_tcp_request(&mut reader).map_err(|e| match e.downcast_ref::<io::Error>() {
+        Some(io_error)
+            if matches!(
+                io_error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            "Timed out waiting for the request".into()
+        }
+        _ => e,
+    })
+}
+
+fn register_tcp_peer(
+    settings: &mut Settings,
+    network_name: &str,
+    socket: TcpStream,
+    request: TcpClientRequest,
+    connected_at: Instant,
+    use_preshared_key: bool,
+) -> Result<(), Box<dyn Error>> {
+    let network = settings
+        .networks
+        .get_mut(network_name)
+        .ok_or("Unknown network")?;
+    let peer = prepare_peer(network, request.peer_name, request.public_key)?;
+
+    confirm_peer_registration(&peer)?;
+    if connected_at.elapsed() > CONFIRMATION_DEADLINE {
+        return Err("Confirmation took too long and the client has given up, please retry".into());
+    }
+
+    let server_public_key = network.private_key.get_public();
+    let exchange = kem::server_exchange(
+        &peer.public_key,
+        &request.kem_key,
+        &server_public_key,
+        use_preshared_key,
+    );
+    let response_header = if exchange.ciphertext.is_empty() {
+        format!("{PROTOCOL}\n\n")
+    } else {
+        format!(
+            "{PROTOCOL}\nKemCiphertext: {}\n\n",
+            kem::encode_ciphertext(&exchange.ciphertext)
+        )
+    };
+    let preshared_key = exchange.preshared_key;
+    let config = render_client_config(
+        &peer.ip4,
+        &peer.ip6,
+        &server_public_key,
+        &IpNetwork::V4(network.net4),
+        &IpNetwork::V6(network.net6),
+        network.port,
+        preshared_key.as_ref().map(|_| PRESHARED_KEY_PLACEHOLDER),
+    );
+    let peer_name = peer.name.clone();
+
+    apply_peer(network_name, network, peer, preshared_key)?;
+    settings.persist()?;
+
+    let sent = (|| -> io::Result<()> {
+        let mut writer = BufWriter::new(&socket);
+        writer.write_all(response_header.as_bytes())?;
+        writer.write_all(config.as_bytes())?;
+        writer.flush()
+    })();
+    if let Err(e) = sent {
+        let network = settings
+            .networks
+            .get_mut(network_name)
+            .ok_or("Unknown network")?;
+        remove_peer(network_name, network, &peer_name)?;
+        settings.persist()?;
+        return Err(format!("Could not send config to client, peer removed again: {}", e).into());
+    }
+
+    println!("Verification code: {}", exchange.verification_code);
+    println!(
+        "The client must show the same code. If it does not, delete peer {} again.",
+        peer_name
+    );
+    Ok(())
+}
+
+fn remove_peer(
+    network_name: &str,
+    network: &mut NetworkConf,
+    peer_name: &str,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(peer) = network.peers.remove(peer_name) {
+        DeviceUpdate::new()
+            .remove_peer_by_key(&peer.public_key)
+            .apply(&network_name.parse()?, Backend::Kernel)?;
+    }
+    Ok(())
 }
 
 fn register_manual(
