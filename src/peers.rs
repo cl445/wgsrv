@@ -231,9 +231,18 @@ fn read_tcp_request<R: BufRead>(reader: &mut R) -> Result<TcpClientRequest, Box<
     Err("Too many headers in client request".into())
 }
 
-fn first_available_peer_id(used_ids: impl IntoIterator<Item = u32>) -> Result<u32, Box<dyn Error>> {
+fn max_peer_id(network: &NetworkConf) -> u32 {
+    let last_ip4 = network.net4.size().saturating_sub(2);
+    let last_ip6 = u32::try_from(network.net6.size().saturating_sub(1)).unwrap_or(u32::MAX);
+    last_ip4.min(last_ip6)
+}
+
+fn first_available_peer_id(
+    used_ids: impl IntoIterator<Item = u32>,
+    max_id: u32,
+) -> Result<u32, Box<dyn Error>> {
     let used_ids = used_ids.into_iter().collect::<HashSet<_>>();
-    (2..)
+    (2..=max_id)
         .find(|id| !used_ids.contains(id))
         .ok_or("No more valid slots in network".into())
 }
@@ -257,7 +266,7 @@ fn prepare_peer(
         return Err(format!("Public key already registered as peer {}", existing_name).into());
     }
 
-    let id = first_available_peer_id(network.peers.values().map(|p| p.id))?;
+    let id = first_available_peer_id(network.peers.values().map(|p| p.id), max_peer_id(network))?;
     Ok(PendingPeer {
         name: peer_name,
         public_key,
@@ -701,13 +710,29 @@ mod tests {
     }
 
     #[test]
+    fn never_assigns_ipv4_broadcast_address() {
+        let network = test_network();
+
+        assert_eq!(max_peer_id(&network), 254);
+        assert!(first_available_peer_id(2..=254, max_peer_id(&network)).is_err());
+    }
+
+    #[test]
+    fn limits_peer_id_by_smaller_ipv6_network() {
+        let mut network = test_network();
+        network.net6 = "fd00::/124".parse().unwrap();
+
+        assert_eq!(max_peer_id(&network), 15);
+    }
+
+    #[test]
     fn finds_first_available_peer_id_from_two() {
-        assert_eq!(first_available_peer_id([2, 4, 5]).unwrap(), 3);
+        assert_eq!(first_available_peer_id([2, 4, 5], 254).unwrap(), 3);
     }
 
     #[test]
     fn uses_two_when_no_peer_ids_are_used() {
-        assert_eq!(first_available_peer_id([]).unwrap(), 2);
+        assert_eq!(first_available_peer_id([], 254).unwrap(), 2);
     }
 
     #[test]
