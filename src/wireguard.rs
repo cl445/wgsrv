@@ -3,7 +3,7 @@ use crate::config::Peer;
 use wireguard_control::{Key, PeerConfigBuilder};
 
 pub trait WireGuard: Sync {
-    fn add_peer(&self, interface: &str, peer: &Peer) -> Result<()>;
+    fn set_peer(&self, interface: &str, peer: &Peer, replacing: Option<&Key>) -> Result<()>;
     fn remove_peer(&self, interface: &str, public_key: &Key) -> Result<()>;
 }
 
@@ -36,10 +36,13 @@ mod kernel {
     }
 
     impl WireGuard for Kernel {
-        fn add_peer(&self, interface: &str, peer: &Peer) -> Result<()> {
-            DeviceUpdate::new()
-                .add_peer(peer_config(peer))
-                .apply(&interface_name(interface)?, Backend::Kernel)?;
+        fn set_peer(&self, interface: &str, peer: &Peer, replacing: Option<&Key>) -> Result<()> {
+            let update = DeviceUpdate::new().add_peer(peer_config(peer));
+            let update = match replacing {
+                Some(old) if *old != peer.public_key => update.remove_peer_by_key(old),
+                _ => update,
+            };
+            update.apply(&interface_name(interface)?, Backend::Kernel)?;
             Ok(())
         }
 
@@ -104,16 +107,17 @@ pub(crate) mod tests {
     }
 
     impl WireGuard for Fake {
-        fn add_peer(&self, _interface: &str, peer: &Peer) -> Result<()> {
+        fn set_peer(&self, _interface: &str, peer: &Peer, replacing: Option<&Key>) -> Result<()> {
             let mut failing_adds = self.failing_adds.lock().unwrap();
             if *failing_adds > 0 {
                 *failing_adds -= 1;
                 return Err("kernel refused peer".into());
             }
-            self.peers
-                .lock()
-                .unwrap()
-                .insert(peer.public_key.to_base64(), peer.clone());
+            let mut peers = self.peers.lock().unwrap();
+            peers.insert(peer.public_key.to_base64(), peer.clone());
+            if let Some(old) = replacing.filter(|old| **old != peer.public_key) {
+                peers.remove(&old.to_base64());
+            }
             Ok(())
         }
 

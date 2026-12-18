@@ -62,8 +62,10 @@ impl Config {
     }
 
     pub fn network_mut(&mut self, name: &str) -> Result<&mut Network> {
-        let error = unknown("network", name, self.networks.keys());
-        self.networks.get_mut(name).ok_or(error)
+        if !self.networks.contains_key(name) {
+            return Err(unknown("network", name, self.networks.keys()));
+        }
+        Ok(self.networks.get_mut(name).expect("checked above"))
     }
 }
 
@@ -129,25 +131,23 @@ impl Network {
         ))
     }
 
-    pub fn check_new_peer(&self, name: &str, public_key: &Key) -> Result<()> {
+    pub fn check_registration(&self, name: &str, public_key: &Key, replacing: bool) -> Result<()> {
         validate_name(name, MAX_NAME_LENGTH, "peer name")?;
-        if self.peers.contains_key(name) {
-            return Err(format!(
-                "Peer {} is already registered, use --replace on the server to replace its keys",
-                name
-            )
-            .into());
+        match (replacing, self.peers.contains_key(name)) {
+            (true, false) => return Err(format!("Peer {} is not registered", name).into()),
+            (false, true) => {
+                return Err(format!(
+                    "Peer {} is already registered, the server can replace its keys with --replace {}",
+                    name, name
+                )
+                .into());
+            }
+            _ => {}
         }
-        self.check_public_key_free(public_key, None)
-    }
-
-    pub fn check_public_key_free(&self, public_key: &Key, except: Option<&str>) -> Result<()> {
-        if let Some((existing, _)) = self
-            .peers
-            .iter()
-            .find(|(name, peer)| peer.public_key == *public_key && Some(name.as_str()) != except)
-        {
-            return Err(format!("Public key is already registered as peer {}", existing).into());
+        if self.peers.iter().any(|(existing, peer)| {
+            peer.public_key == *public_key && (!replacing || existing != name)
+        }) {
+            return Err("Public key is already registered to another peer".into());
         }
         Ok(())
     }
@@ -447,9 +447,36 @@ pub(crate) mod tests {
         let public_key = peer.public_key.clone();
         network.peers.insert("laptop".to_string(), peer);
 
-        assert!(network.check_new_peer("laptop", &Key::zero()).is_err());
-        assert!(network.check_new_peer("desktop", &public_key).is_err());
-        assert!(network.check_new_peer("desktop", &Key::zero()).is_ok());
+        assert!(
+            network
+                .check_registration("laptop", &Key::zero(), false)
+                .is_err()
+        );
+        assert!(
+            network
+                .check_registration("desktop", &public_key, false)
+                .is_err()
+        );
+        assert!(
+            network
+                .check_registration("desktop", &Key::zero(), false)
+                .is_ok()
+        );
+        assert!(
+            network
+                .check_registration("laptop", &public_key, true)
+                .is_ok()
+        );
+        assert!(
+            network
+                .check_registration("laptop", &Key::zero(), true)
+                .is_ok()
+        );
+        assert!(
+            network
+                .check_registration("desktop", &Key::zero(), true)
+                .is_err()
+        );
     }
 
     #[test]
@@ -458,7 +485,9 @@ pub(crate) mod tests {
 
         for name in ["", "a b", "evil\nname", "-flag", &"x".repeat(65)] {
             assert!(
-                network.check_new_peer(name, &Key::zero()).is_err(),
+                network
+                    .check_registration(name, &Key::zero(), false)
+                    .is_err(),
                 "{name:?}"
             );
         }

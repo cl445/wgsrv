@@ -1,5 +1,6 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use wgsrv::Result;
@@ -185,9 +186,10 @@ mod server {
 
             #[arg(
                 long,
-                help = "Allow an existing peer to register new keys, keeping its addresses"
+                value_name = "PEER",
+                help = "Let this existing peer register new keys, keeping its addresses"
             )]
-            replace: bool,
+            replace: Option<String>,
         },
         #[command(about = "Show a peer including its preshared key")]
         Show {
@@ -286,8 +288,12 @@ fn run(cli: Cli) -> Result<()> {
         ),
         Command::Migrate { from } => migrate(&store, &from),
         Command::Completions { shell } => {
-            clap_complete::generate(shell, &mut Cli::command(), "wgsrv", &mut std::io::stdout());
-            Ok(())
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "wgsrv", &mut script);
+            match std::io::stdout().write_all(&script) {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+                _ => Ok(()),
+            }
         }
     }
 }
