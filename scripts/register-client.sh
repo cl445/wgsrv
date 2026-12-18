@@ -31,12 +31,16 @@ need_command() {
     command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
 }
 
+tty_available() {
+    { : </dev/tty; } 2>/dev/null
+}
+
 prompt() {
     local question=$1
     local default_value=$2
     local response
 
-    if [[ ! -t 0 && ! -r /dev/tty ]]; then
+    if ! tty_available; then
         printf '%s\n' "$default_value"
         return
     fi
@@ -220,7 +224,7 @@ read_until_marker() {
     local block='' line
     local input=/dev/stdin
 
-    if [[ -r /dev/tty ]]; then
+    if tty_available; then
         input=/dev/tty
     fi
 
