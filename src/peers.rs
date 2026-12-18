@@ -249,6 +249,13 @@ fn prepare_peer(
     if network.peers.contains_key(&peer_name) {
         return Err("Peer already registered".into());
     }
+    if let Some((existing_name, _)) = network
+        .peers
+        .iter()
+        .find(|(_, peer)| peer.public_key.as_bytes() == public_key.as_bytes())
+    {
+        return Err(format!("Public key already registered as peer {}", existing_name).into());
+    }
 
     let id = first_available_peer_id(network.peers.values().map(|p| p.id))?;
     Ok(PendingPeer {
@@ -664,6 +671,33 @@ mod tests {
         let mut reader = Cursor::new("");
 
         assert!(read_required_line(&mut reader, "peer name").is_err());
+    }
+
+    fn test_network() -> NetworkConf {
+        NetworkConf {
+            domain: "wg0".to_string(),
+            net4: "10.0.0.0/24".parse().unwrap(),
+            net6: "fd00::/64".parse().unwrap(),
+            port: 51820,
+            private_key: Key::zero(),
+            peers: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_public_key_registered_under_another_name() {
+        let mut network = test_network();
+        let public_key = Key::generate_private().get_public();
+        network.peers.insert(
+            "laptop".to_string(),
+            PeerConf {
+                public_key: public_key.clone(),
+                preshared_key: None,
+                id: 2,
+            },
+        );
+
+        assert!(prepare_peer(&network, "desktop".to_string(), public_key).is_err());
     }
 
     #[test]
