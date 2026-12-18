@@ -83,6 +83,8 @@ parse_host() {
     if [[ $server =~ ^\[(.+)\]:([0-9]+)$ ]]; then
         HOST=${BASH_REMATCH[1]}
         PORT=${BASH_REMATCH[2]}
+    elif [[ $server =~ ^\[(.+)\]$ ]]; then
+        HOST=${BASH_REMATCH[1]}
     elif [[ $server == *:* && $server != *:*:* ]]; then
         HOST=${server%:*}
         PORT=${server##*:}
@@ -91,6 +93,14 @@ parse_host() {
     [[ -n "$HOST" ]] || die "Invalid host"
     [[ $PORT =~ ^[0-9]+$ ]] || die "Invalid port: $PORT"
     ((PORT > 0 && PORT <= 65535)) || die "Invalid port: $PORT"
+}
+
+bracket_ipv6() {
+    if [[ $1 == *:* ]]; then
+        printf '[%s]\n' "$1"
+    else
+        printf '%s\n' "$1"
+    fi
 }
 
 resolve_endpoint_host() {
@@ -301,7 +311,7 @@ if [[ -z "${PUBLIC_KEY:-}" ]]; then
     PUBLIC_KEY=$(wg pubkey <<<"$PRIVATE_KEY")
 fi
 
-ENDPOINT_HOST=$(resolve_endpoint_host "$HOST")
+ENDPOINT_HOST=$(bracket_ipv6 "$(resolve_endpoint_host "$HOST")")
 
 if [[ $MANUAL == true ]]; then
     info "Adding peer $PEER_NAME to $HOST:$PORT manually with public key $PUBLIC_KEY"
