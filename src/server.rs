@@ -222,7 +222,7 @@ pub fn peer_delete(
 pub struct RegisterOptions {
     pub listen: Option<SocketAddr>,
     pub preshared_key: bool,
-    pub replace: bool,
+    pub replace: Option<String>,
 }
 
 pub fn peer_register(
@@ -237,9 +237,13 @@ pub fn peer_register(
         wireguard: &Kernel,
         network: network_name,
         preshared_key: options.preshared_key,
-        replace: options.replace,
+        replace: options.replace.as_deref(),
     };
-    prompt.say(&client_command_hint(network_name, options.listen));
+    prompt.say(&client_command_hint(
+        network_name,
+        options.listen,
+        options.replace.as_deref(),
+    ));
     match options.listen {
         None => serve_manual(&registrar, prompt),
         Some(address) => serve_tcp(
@@ -251,21 +255,23 @@ pub fn peer_register(
     }
 }
 
-fn client_command_hint(network_name: &str, listen: Option<SocketAddr>) -> String {
-    match listen {
-        None => "On the client, run: wgsrv client register --manual <server> <name>".to_string(),
-        Some(address) => {
-            let server = if address.port() == DEFAULT_REGISTRATION_PORT {
-                "<server>".to_string()
-            } else {
-                format!("<server>:{}", address.port())
-            };
-            format!(
-                "On the client, run: sudo wgsrv client register {} <name> --output /etc/wireguard/{}.conf --enable --restart",
-                server, network_name
-            )
+fn client_command_hint(
+    network_name: &str,
+    listen: Option<SocketAddr>,
+    peer_name: Option<&str>,
+) -> String {
+    let name = peer_name.unwrap_or("<name>");
+    let command = match listen {
+        None => format!("wgsrv client register --manual <server> {}", name),
+        Some(address) if address.port() == DEFAULT_REGISTRATION_PORT => {
+            format!("wgsrv client register <server> {}", name)
         }
-    }
+        Some(address) => format!("wgsrv client register <server>:{} {}", address.port(), name),
+    };
+    format!(
+        "On the client, run: {}\nOn Linux clients, add --output /etc/wireguard/{}.conf --enable --restart to install the tunnel.",
+        command, network_name
+    )
 }
 
 fn handshake_age(now: SystemTime, last_handshake: Option<SystemTime>) -> Option<u64> {
@@ -329,12 +335,14 @@ mod tests {
 
     #[test]
     fn suggests_matching_client_command() {
-        let default = client_command_hint("wg0", Some("0.0.0.0:52001".parse().unwrap()));
-        let custom = client_command_hint("wg0", Some("0.0.0.0:4000".parse().unwrap()));
+        let default = client_command_hint("wg0", Some("0.0.0.0:52001".parse().unwrap()), None);
+        let custom = client_command_hint("wg0", Some("0.0.0.0:4000".parse().unwrap()), None);
+        let replace = client_command_hint("wg0", None, Some("laptop"));
 
-        assert!(default.contains("register <server> <name> --output /etc/wireguard/wg0.conf"));
-        assert!(custom.contains("<server>:4000"));
-        assert!(client_command_hint("wg0", None).contains("--manual"));
+        assert!(default.contains("run: wgsrv client register <server> <name>\n"));
+        assert!(default.contains("--output /etc/wireguard/wg0.conf"));
+        assert!(custom.contains("<server>:4000 <name>"));
+        assert!(replace.contains("register --manual <server> laptop"));
     }
 
     #[test]

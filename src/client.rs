@@ -164,6 +164,7 @@ pub struct Options {
 
 pub fn register(options: &Options, prompt: &mut dyn Prompt) -> Result<()> {
     let (host, port) = parse_server(&options.server)?;
+    check_output(options, prompt)?;
     let private_key = Key::generate_private();
     let pending = request(&options.name, &private_key.get_public());
 
@@ -203,12 +204,7 @@ pub fn register(options: &Options, prompt: &mut dyn Prompt) -> Result<()> {
     match &options.output {
         None => prompt.say(&config),
         Some(path) => {
-            if path.exists() && !prompt.confirm(&format!("Overwrite {}?", path.display())) {
-                prompt.say(&config);
-                return Err("Configuration not written".into());
-            }
-            write_private(path, &config)?;
-            prompt.say(&format!("Wrote {}", path.display()));
+            install(path, &config, prompt)?;
             if options.enable {
                 systemctl("enable", path)?;
             }
@@ -217,6 +213,47 @@ pub fn register(options: &Options, prompt: &mut dyn Prompt) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn check_output(options: &Options, prompt: &mut dyn Prompt) -> Result<()> {
+    let Some(path) = &options.output else {
+        return Ok(());
+    };
+    if options.enable || options.restart {
+        if !cfg!(target_os = "linux") {
+            return Err("--enable and --restart need systemd and wg-quick on Linux".into());
+        }
+        if wg_quick_service(path).is_none() {
+            return Err(
+                "--enable and --restart need an output file like /etc/wireguard/wg0.conf".into(),
+            );
+        }
+    }
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !directory.is_dir() {
+        return Err(format!("Directory {} does not exist", directory.display()).into());
+    }
+    if path.exists() && !prompt.confirm(&format!("Overwrite {}?", path.display())) {
+        return Err(format!("Not overwriting {}", path.display()).into());
+    }
+    Ok(())
+}
+
+fn install(path: &Path, config: &str, prompt: &mut dyn Prompt) -> Result<()> {
+    if let Err(e) = write_private(path, config) {
+        prompt.say(&format!(
+            "Could not write {}: {}\nSave this configuration yourself, it contains the only copy of the private key:",
+            path.display(),
+            e
+        ));
+        prompt.say(config);
+        return Err(e);
+    }
+    prompt.say(&format!("Wrote {}", path.display()));
     Ok(())
 }
 
@@ -334,6 +371,61 @@ mod tests {
         assert!(config.contains("PresharedKey = "));
         assert!(config.contains("Endpoint = [2001:db8::1]:51820\n"));
         assert!(config.ends_with("PersistentKeepalive = 25\n"));
+    }
+
+    fn options(output: &str, enable: bool) -> Options {
+        Options {
+            server: "vpn.example.org".to_string(),
+            name: "laptop".to_string(),
+            manual: false,
+            keepalive: false,
+            output: Some(PathBuf::from(output)),
+            enable,
+            restart: false,
+        }
+    }
+
+    #[test]
+    fn checks_output_before_contacting_server() {
+        use crate::prompt::tests::Scripted;
+        let mut prompt = Scripted::default();
+
+        assert!(check_output(&options("./wg0.conf", true), &mut prompt).is_err());
+        assert!(check_output(&options("/nonexistent-dir/wg0.conf", false), &mut prompt).is_err());
+        assert!(check_output(&options("./wg0.conf", false), &mut prompt).is_ok());
+    }
+
+    #[test]
+    fn existing_output_needs_confirmation_up_front() {
+        use crate::prompt::tests::Scripted;
+        let dir = crate::config::tests::temp_dir("client-overwrite");
+        let path = dir.join("wg0.conf");
+        fs::write(&path, "old").unwrap();
+        let options = options(path.to_str().unwrap(), false);
+
+        assert!(check_output(&options, &mut Scripted::answering(&[false])).is_err());
+        assert!(check_output(&options, &mut Scripted::answering(&[true])).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_write_prints_config_with_private_key() {
+        use crate::prompt::tests::Scripted;
+        let mut prompt = Scripted::default();
+
+        let result = install(
+            Path::new("/nonexistent-dir/wg0.conf"),
+            "PrivateKey = secret\n",
+            &mut prompt,
+        );
+
+        assert!(result.is_err());
+        assert!(
+            prompt
+                .output
+                .iter()
+                .any(|line| line.contains("PrivateKey = secret"))
+        );
     }
 
     #[test]

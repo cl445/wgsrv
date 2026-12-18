@@ -132,16 +132,16 @@ preshared key.
 
 To give an existing peer new keys, for example on a new device or to add a
 preshared key to a peer registered with wgsrv 0.3, start the registration with
-`--replace` and register the client under its existing name:
+`--replace` and the peer's name, then register the client under that name:
 
 ```sh
-sudo wgsrv peer register wg0 --replace
+sudo wgsrv peer register wg0 --replace laptop
 ```
 
-The peer keeps its addresses. If the server cannot apply the new keys, the old
-ones stay in place. Once the server has sent its response, the old keys no
-longer work, so run the client over a connection that does not use the tunnel
-of the peer you are replacing.
+The server accepts only this peer and keeps its addresses. If the server cannot
+apply the new keys, the old ones stay in place. Once the server has sent its
+response, the old keys no longer work, so run the client over a connection that
+does not use the tunnel of the peer you are replacing.
 
 ### Managing Peers
 

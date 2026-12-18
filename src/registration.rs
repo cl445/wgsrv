@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::config::{ConfigStore, Peer};
+use crate::config::{Config, ConfigStore, Network, Peer};
 use crate::handshake::{derive_preshared_key, encapsulate, transcript, verification_code};
 use crate::prompt::Prompt;
 use crate::protocol::{
@@ -21,7 +21,7 @@ pub struct Registrar<'a> {
     pub wireguard: &'a dyn WireGuard,
     pub network: &'a str,
     pub preshared_key: bool,
-    pub replace: bool,
+    pub replace: Option<&'a str>,
 }
 
 pub struct Pending {
@@ -64,19 +64,27 @@ pub struct Registered {
 }
 
 impl Registrar<'_> {
+    fn network<'c>(&self, config: &'c mut Config) -> Result<&'c mut Network> {
+        config
+            .networks
+            .get_mut(self.network)
+            .ok_or_else(|| "Network no longer exists".into())
+    }
+
     pub fn prepare(&self, request: Request) -> Result<Pending> {
-        let config = self.store.load()?;
-        let network = config.network(self.network)?;
-        let replaces = match network.peers.get(&request.name) {
-            Some(old) if self.replace => {
-                network.check_public_key_free(&request.public_key, Some(&request.name))?;
-                Some(old.clone())
+        let replacing = match self.replace {
+            Some(name) if name != request.name => {
+                return Err(
+                    format!("This registration only replaces the keys of peer {}", name).into(),
+                );
             }
-            _ => {
-                network.check_new_peer(&request.name, &request.public_key)?;
-                None
-            }
+            Some(_) => true,
+            None => false,
         };
+        let mut config = self.store.load()?;
+        let network = self.network(&mut config)?;
+        network.check_registration(&request.name, &request.public_key, replacing)?;
+        let replaces = replacing.then(|| network.peers[&request.name].clone());
         let (ipv4, ipv6) = match &replaces {
             Some(old) => (old.ipv4, old.ipv6),
             None => network.allocate_addresses()?,
@@ -99,22 +107,21 @@ impl Registrar<'_> {
         };
 
         let (response, transcript, peer) = self.store.update(|config| {
-            let network = config.network_mut(self.network)?;
-            let changed = || "Configuration changed during the registration, please retry";
-            match &pending.replaces {
-                Some(old) => {
-                    if network.peers.get(&pending.name) != Some(old) {
-                        return Err(changed().into());
-                    }
-                    network.check_public_key_free(&pending.public_key, Some(&pending.name))?;
-                }
-                None => {
-                    network.check_new_peer(&pending.name, &pending.public_key)?;
-                    network
-                        .check_addresses_free(pending.ipv4, pending.ipv6)
-                        .map_err(|_| changed())?;
-                }
+            let network = self.network(config)?;
+            let unchanged = match &pending.replaces {
+                Some(old) => network.peers.get(&pending.name) == Some(old),
+                None => network
+                    .check_addresses_free(pending.ipv4, pending.ipv6)
+                    .is_ok(),
+            };
+            if !unchanged {
+                return Err("Configuration changed during the registration, please retry".into());
             }
+            network.check_registration(
+                &pending.name,
+                &pending.public_key,
+                pending.replaces.is_some(),
+            )?;
             let response = Response::Accepted(Accepted {
                 address4: Ipv4Network::new(pending.ipv4, network.ipv4.prefix())?,
                 address6: Ipv6Network::new(pending.ipv6, network.ipv6.prefix())?,
@@ -148,42 +155,61 @@ impl Registrar<'_> {
             response,
             verification_code: verification_code(&transcript),
         };
-        if let Err(e) = self.apply(&registered) {
-            self.rollback(&registered)?;
-            return Err(e);
+        let replacing = registered.replaced.as_ref().map(|old| &old.public_key);
+        if let Err(e) = self
+            .wireguard
+            .set_peer(self.network, &registered.peer, replacing)
+        {
+            return Err(match self.restore_config(&registered) {
+                Ok(()) => e,
+                Err(restore) => format!(
+                    "{}; restoring the configuration failed as well: {}",
+                    e, restore
+                )
+                .into(),
+            });
         }
         Ok(registered)
     }
 
-    fn apply(&self, registered: &Registered) -> Result<()> {
-        if let Some(old) = &registered.replaced {
-            self.wireguard.remove_peer(self.network, &old.public_key)?;
+    pub fn rollback(&self, registered: &Registered) -> Result<()> {
+        match &registered.replaced {
+            Some(old) => {
+                self.wireguard
+                    .set_peer(self.network, old, Some(&registered.peer.public_key))?
+            }
+            None => self
+                .wireguard
+                .remove_peer(self.network, &registered.peer.public_key)?,
         }
-        self.wireguard.add_peer(self.network, &registered.peer)
+        self.restore_config(registered)
     }
 
-    pub fn rollback(&self, registered: &Registered) -> Result<()> {
-        let _ = self
-            .wireguard
-            .remove_peer(self.network, &registered.peer.public_key);
+    fn restore_config(&self, registered: &Registered) -> Result<()> {
         self.store.update(|config| {
-            let peers = &mut config.network_mut(self.network)?.peers;
+            let peers = &mut self.network(config)?.peers;
             match &registered.replaced {
                 Some(old) => peers.insert(registered.name.clone(), old.clone()),
                 None => peers.remove(&registered.name),
             };
             Ok(())
-        })?;
-        if let Some(old) = &registered.replaced {
-            self.wireguard.add_peer(self.network, old)?;
-        }
-        Ok(())
+        })
     }
 
     fn announce(&self, prompt: &mut dyn Prompt, registered: &Registered) {
+        let advice = match &registered.replaced {
+            Some(_) => format!(
+                "the old keys of {} are already gone, so run `wgsrv peer register {} --replace {}` again",
+                registered.name, self.network, registered.name
+            ),
+            None => format!(
+                "remove the peer with `wgsrv peer delete {} {}`",
+                self.network, registered.name
+            ),
+        };
         prompt.say(&format!(
-            "Verification code: {}\nThe client must show the same code. If it does not, remove the peer with `wgsrv peer delete {} {}`.",
-            registered.verification_code, self.network, registered.name
+            "Verification code: {}\nThe client must show the same code. If it does not, {}.",
+            registered.verification_code, advice
         ));
     }
 }
@@ -344,13 +370,13 @@ mod tests {
                 wireguard: &self.wireguard,
                 network: "wg0",
                 preshared_key,
-                replace: false,
+                replace: None,
             }
         }
 
         fn replacing_registrar(&self) -> Registrar<'_> {
             Registrar {
-                replace: true,
+                replace: Some("laptop"),
                 ..self.registrar(true)
             }
         }
@@ -583,7 +609,7 @@ mod tests {
             .unwrap();
         fixture
             .wireguard
-            .add_peer("wg0", &fixture.network().peers["laptop"])
+            .set_peer("wg0", &fixture.network().peers["laptop"], None)
             .unwrap();
         public_key
     }
@@ -653,6 +679,78 @@ mod tests {
         };
 
         assert!(fixture.replacing_registrar().prepare(request).is_err());
+    }
+
+    #[test]
+    fn replace_only_accepts_the_named_peer() {
+        let fixture = Fixture::new("replace-scope");
+        legacy_peer_without_preshared_key(&fixture);
+        let (pending, _) = client_request("desktop");
+
+        let error = fixture
+            .replacing_registrar()
+            .prepare(Request::from_message(pending.message()).unwrap())
+            .err()
+            .unwrap();
+
+        assert!(
+            error
+                .to_string()
+                .contains("only replaces the keys of peer laptop")
+        );
+    }
+
+    #[test]
+    fn rollback_of_replacement_restores_old_peer() {
+        let fixture = Fixture::new("replace-rollback");
+        let old_key = legacy_peer_without_preshared_key(&fixture);
+        let registrar = fixture.replacing_registrar();
+        let (pending, new_key) = client_request("laptop");
+        let prepared = registrar
+            .prepare(Request::from_message(pending.message()).unwrap())
+            .unwrap();
+        let registered = registrar.commit(prepared, pending.message()).unwrap();
+
+        registrar.rollback(&registered).unwrap();
+
+        assert!(fixture.network().peers["laptop"].public_key == old_key);
+        assert!(fixture.wireguard.contains(&old_key));
+        assert!(!fixture.wireguard.contains(&new_key));
+    }
+
+    #[test]
+    fn replacement_advice_does_not_suggest_delete() {
+        let fixture = Fixture::new("replace-advice");
+        legacy_peer_without_preshared_key(&fixture);
+        let registrar = fixture.replacing_registrar();
+        let (pending, _) = client_request("laptop");
+        let prepared = registrar
+            .prepare(Request::from_message(pending.message()).unwrap())
+            .unwrap();
+        let registered = registrar.commit(prepared, pending.message()).unwrap();
+        let mut prompt = Scripted::default();
+
+        registrar.announce(&mut prompt, &registered);
+
+        assert!(prompt.output[0].contains("--replace laptop"));
+        assert!(!prompt.output[0].contains("peer delete"));
+    }
+
+    #[test]
+    fn rejection_does_not_reveal_network_names() {
+        let fixture = Fixture::new("no-leak");
+        let registrar = Registrar {
+            network: "missing",
+            ..fixture.registrar(true)
+        };
+        let (pending, _) = client_request("laptop");
+
+        let error = registrar
+            .prepare(Request::from_message(pending.message()).unwrap())
+            .err()
+            .unwrap();
+
+        assert!(!error.to_string().contains("wg0"));
     }
 
     #[test]
