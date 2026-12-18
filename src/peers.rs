@@ -1,4 +1,4 @@
-use crate::helpers::{get_nth_ip, user_confirm};
+use crate::helpers::{get_nth_ip, user_confirm, user_confirm_explicit};
 use crate::kem::{self, ClientKemKey};
 use crate::settings::{NetworkConf, PeerConf, Settings};
 use clap::Subcommand;
@@ -277,7 +277,7 @@ fn prepare_peer(
 }
 
 fn confirm_peer_registration(peer: &PendingPeer) -> Result<(), Box<dyn Error>> {
-    if user_confirm(&format!(
+    if user_confirm_explicit(&format!(
         "Register peer {} with public key {} with ips {} and {}?",
         peer.name,
         peer.public_key.to_base64(),
