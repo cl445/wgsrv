@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use termion::color;
 use wireguard_control::{Backend, Device, DeviceUpdate, Key, PeerConfigBuilder};
 
@@ -356,6 +356,15 @@ fn render_manual_config_block(config: &str) -> String {
     format!("{MANUAL_CONFIG_BEGIN}\n{config}{MANUAL_CONFIG_END}\n")
 }
 
+fn handshake_age(now: SystemTime, last_handshake: Option<SystemTime>) -> Option<u64> {
+    let last_handshake = last_handshake.filter(|time| *time != UNIX_EPOCH)?;
+    Some(
+        now.duration_since(last_handshake)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+}
+
 fn list(settings: &Settings, network_name: String) -> Result<(), Box<dyn Error>> {
     let network = settings
         .networks
@@ -383,8 +392,7 @@ fn list(settings: &Settings, network_name: String) -> Result<(), Box<dyn Error>>
         ) = if let Some(peer_info) = peer_info {
             let tx_bytes = format_bytes(peer_info.stats.tx_bytes);
             let rx_bytes = format_bytes(peer_info.stats.rx_bytes);
-            if let Some(handshake) = peer_info.stats.last_handshake_time {
-                let handshake = now.duration_since(handshake)?.as_secs();
+            if let Some(handshake) = handshake_age(now, peer_info.stats.last_handshake_time) {
                 let state_color: Box<dyn color::Color> = if handshake > 300 {
                     Box::new(color::Yellow)
                 } else {
@@ -723,6 +731,32 @@ mod tests {
         network.net6 = "fd00::/124".parse().unwrap();
 
         assert_eq!(max_peer_id(&network), 15);
+    }
+
+    #[test]
+    fn treats_epoch_handshake_as_none() {
+        assert_eq!(handshake_age(SystemTime::now(), Some(UNIX_EPOCH)), None);
+        assert_eq!(handshake_age(SystemTime::now(), None), None);
+    }
+
+    #[test]
+    fn treats_future_handshake_as_just_now() {
+        let now = SystemTime::now();
+
+        assert_eq!(
+            handshake_age(now, Some(now + Duration::from_secs(5))),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn computes_handshake_age() {
+        let now = SystemTime::now();
+
+        assert_eq!(
+            handshake_age(now, Some(now - Duration::from_secs(90))),
+            Some(90)
+        );
     }
 
     #[test]
