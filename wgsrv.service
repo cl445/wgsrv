@@ -2,7 +2,7 @@
 Description=WireGuard via wgsrv
 After=network-online.target nss-lookup.target
 Wants=network-online.target nss-lookup.target
-Documentation=https://github.com/swillner/wgsrv
+Documentation=https://github.com/cl445/wgsrv
 
 [Service]
 Type=oneshot
