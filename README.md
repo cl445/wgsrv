@@ -51,6 +51,15 @@ sudo install -m 755 wgsrv-v0.4.0-x86_64-unknown-linux-musl/wgsrv /usr/local/bin/
 The Linux binaries are statically linked and run on any distribution. On macOS,
 use `shasum -a 256 -c` instead of `sha256sum -c`.
 
+The macOS binaries are not signed or notarized. If macOS refuses to start
+`wgsrv` because it cannot verify the developer, remove the quarantine flag once:
+
+```sh
+sudo xattr -d com.apple.quarantine /usr/local/bin/wgsrv
+```
+
+Browsers set this flag on downloads, `curl` does not.
+
 Use the same version on the server and on all clients. A client and a server
 from different protocol versions refuse to talk to each other and say so.
 
