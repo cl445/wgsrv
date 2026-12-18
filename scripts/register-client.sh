@@ -4,11 +4,12 @@ set -euo pipefail
 COLOR_ORANGE='\033[0;33m'
 COLOR_LIGHT_GRAY='\033[0;37m'
 COLOR_CLEAR='\033[0m'
-MANUAL_REQUEST_BEGIN='-----BEGIN WGSRV CLIENT REQUEST-----'
-MANUAL_REQUEST_END='-----END WGSRV CLIENT REQUEST-----'
-MANUAL_CONFIG_BEGIN='-----BEGIN WGSRV CLIENT CONFIG-----'
-MANUAL_CONFIG_END='-----END WGSRV CLIENT CONFIG-----'
-PROTOCOL_V2='WGSRV/2'
+PROTOCOL='WGSRV-PQ/1'
+PROJECT_URL='https://github.com/cl445/wgsrv'
+MANUAL_REQUEST_BEGIN='-----BEGIN WGSRV-PQ/1 CLIENT REQUEST-----'
+MANUAL_REQUEST_END='-----END WGSRV-PQ/1 CLIENT REQUEST-----'
+MANUAL_CONFIG_BEGIN='-----BEGIN WGSRV-PQ/1 CLIENT CONFIG-----'
+MANUAL_CONFIG_END='-----END WGSRV-PQ/1 CLIENT CONFIG-----'
 KEM_TRANSCRIPT_LABEL='wgsrv-kem-v1'
 KEM_PSK_LABEL='wgsrv-psk-v1'
 KEM_DIR=''
@@ -141,7 +142,7 @@ register_peer() {
 
     err_file="$KEM_DIR/nc.err"
     if raw=$(printf '%s\nName: %s\nPublicKey: %s\nKemKey: %s\n\n' \
-        "$PROTOCOL_V2" "$PEER_NAME" "$PUBLIC_KEY" \
+        "$PROTOCOL" "$PEER_NAME" "$PUBLIC_KEY" \
         "$(openssl base64 -A -in "$KEM_DIR/kem.pub.der")" |
         timeout 30 nc "$HOST" "$PORT" 2>"$err_file"); then
         :
@@ -150,7 +151,9 @@ register_peer() {
         cat "$err_file" >&2
         die "Could not register peer with $HOST:$PORT (exit $nc_status)"
     fi
-    [[ -n "$raw" ]] || die "Server returned an empty configuration"
+    [[ -n "$raw" ]] || die "Server returned an empty response. Server and client must both come from $PROJECT_URL"
+    [[ ${raw%%$'\n'*} == "$PROTOCOL" ]] || die "Server does not speak $PROTOCOL. Server and client must both come from $PROJECT_URL"
+    raw=${raw#*$'\n'}
 
     RESPONSE=''
     while IFS= read -r line; do
@@ -233,7 +236,7 @@ manual_register_peer() {
     info "Paste server config block, ending with $MANUAL_CONFIG_END:"
     RESPONSE=$(read_until_marker "$MANUAL_CONFIG_END")
 
-    [[ $RESPONSE == *"$MANUAL_CONFIG_BEGIN"* ]] || die "Missing config begin marker"
+    [[ $RESPONSE == *"$MANUAL_CONFIG_BEGIN"* ]] || die "Missing $MANUAL_CONFIG_BEGIN marker. Server and client must both come from $PROJECT_URL"
     [[ $RESPONSE == *"$MANUAL_CONFIG_END"* ]] || die "Missing config end marker"
     RESPONSE=${RESPONSE#*"$MANUAL_CONFIG_BEGIN"}
     RESPONSE=${RESPONSE#$'\n'}

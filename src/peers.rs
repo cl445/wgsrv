@@ -12,11 +12,13 @@ use std::time::SystemTime;
 use termion::color;
 use wireguard_control::{Backend, Device, DeviceUpdate, Key, PeerConfigBuilder};
 
-const MANUAL_REQUEST_BEGIN: &str = "-----BEGIN WGSRV CLIENT REQUEST-----";
-const MANUAL_REQUEST_END: &str = "-----END WGSRV CLIENT REQUEST-----";
-const MANUAL_CONFIG_BEGIN: &str = "-----BEGIN WGSRV CLIENT CONFIG-----";
-const MANUAL_CONFIG_END: &str = "-----END WGSRV CLIENT CONFIG-----";
-const PROTOCOL_V2: &str = "WGSRV/2";
+const PROTOCOL: &str = "WGSRV-PQ/1";
+const UNSUPPORTED_CLIENT: &str = "Unsupported client, get the matching one from \
+     https://raw.githubusercontent.com/cl445/wgsrv/main/scripts/register-client.sh";
+const MANUAL_REQUEST_BEGIN: &str = "-----BEGIN WGSRV-PQ/1 CLIENT REQUEST-----";
+const MANUAL_REQUEST_END: &str = "-----END WGSRV-PQ/1 CLIENT REQUEST-----";
+const MANUAL_CONFIG_BEGIN: &str = "-----BEGIN WGSRV-PQ/1 CLIENT CONFIG-----";
+const MANUAL_CONFIG_END: &str = "-----END WGSRV-PQ/1 CLIENT CONFIG-----";
 const MAX_REQUEST_HEADERS: usize = 16;
 const PRESHARED_KEY_PLACEHOLDER: &str = "PRESHARED_KEY";
 
@@ -154,8 +156,12 @@ fn read_manual_request_block<R: BufRead>(reader: &mut R) -> Result<String, Box<d
             break;
         }
         block.push_str(&line);
-        if line.trim_end_matches(['\r', '\n']) == MANUAL_REQUEST_END {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line == MANUAL_REQUEST_END {
             return Ok(block);
+        }
+        if line.starts_with("-----END ") {
+            return Err(UNSUPPORTED_CLIENT.into());
         }
     }
     Err("Missing end marker in client request".into())
@@ -192,8 +198,8 @@ fn parse_manual_request_block(block: &str) -> Result<ManualClientRequest, Box<dy
 }
 
 fn read_tcp_request<R: BufRead>(reader: &mut R) -> Result<TcpClientRequest, Box<dyn Error>> {
-    if read_required_line(reader, "protocol version")? != PROTOCOL_V2 {
-        return Err("Unsupported client, please update scripts/register-client.sh".into());
+    if read_required_line(reader, "protocol version")? != PROTOCOL {
+        return Err(UNSUPPORTED_CLIENT.into());
     }
 
     let mut peer_name = None;
@@ -441,10 +447,10 @@ fn register_tcp(
                 peer.name
             );
             let response_header = if exchange.ciphertext.is_empty() {
-                "\n".to_string()
+                format!("{PROTOCOL}\n\n")
             } else {
                 format!(
-                    "KemCiphertext: {}\n\n",
+                    "{PROTOCOL}\nKemCiphertext: {}\n\n",
                     kem::encode_ciphertext(&exchange.ciphertext)
                 )
             };
@@ -630,7 +636,7 @@ mod tests {
         let der = encapsulation_key.to_public_key_der().unwrap();
         let kem_key = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
         let mut reader = Cursor::new(format!(
-            "{PROTOCOL_V2}\nName: laptop\nPublicKey: {}\nKemKey: {kem_key}\n\n",
+            "{PROTOCOL}\nName: laptop\nPublicKey: {}\nKemKey: {kem_key}\n\n",
             Key::zero().to_base64()
         ));
 
@@ -642,7 +648,7 @@ mod tests {
     #[test]
     fn rejects_v2_tcp_request_without_kem_key() {
         let mut reader = Cursor::new(format!(
-            "{PROTOCOL_V2}\nName: laptop\nPublicKey: {}\n\n",
+            "{PROTOCOL}\nName: laptop\nPublicKey: {}\n\n",
             Key::zero().to_base64()
         ));
 
@@ -651,9 +657,18 @@ mod tests {
 
     #[test]
     fn rejects_unterminated_v2_tcp_request() {
-        let mut reader = Cursor::new(format!("{PROTOCOL_V2}\nName: laptop\n"));
+        let mut reader = Cursor::new(format!("{PROTOCOL}\nName: laptop\n"));
 
         assert!(read_tcp_request(&mut reader).is_err());
+    }
+
+    #[test]
+    fn rejects_manual_request_block_with_foreign_marker() {
+        let mut reader = Cursor::new(
+            "-----BEGIN WGSRV CLIENT REQUEST-----\nName: laptop\n-----END WGSRV CLIENT REQUEST-----\n",
+        );
+
+        assert!(read_manual_request_block(&mut reader).is_err());
     }
 
     #[test]
