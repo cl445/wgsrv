@@ -94,14 +94,21 @@ check "--no-preshared-key omits key" bash -c "! grep -q PresharedKey '$WORK/desk
 register laptop y
 check "duplicate name is rejected" grep -q "already registered" "$WORK/client.out"
 
-desktop_before=$(grep -A4 '^\[networks.wg-e2e.peers.desktop\]' "$CONFIG")
+old_key=$(server peer show wg-e2e desktop | sed -n 's/^ *Public key: *//p')
+old_ipv4=$(server peer show wg-e2e desktop | sed -n 's/^ *IPv4: *//p')
+old_ipv6=$(server peer show wg-e2e desktop | sed -n 's/^ *IPv6: *//p')
+register laptop y --replace desktop
+check "--replace rejects other names" grep -q "only replaces the keys of peer desktop" "$WORK/client.out"
 rm "$WORK/desktop.conf"
-register desktop y --replace
-desktop_after=$(grep -A4 '^\[networks.wg-e2e.peers.desktop\]' "$CONFIG")
+register desktop y --replace desktop
+new_key=$(server peer show wg-e2e desktop | sed -n 's/^ *Public key: *//p')
 check "--replace adds a preshared key" grep -q '^PresharedKey = ' "$WORK/desktop.conf"
 check "--replace keeps the addresses" test \
-    "$(grep ipv4 <<<"$desktop_before")" = "$(grep ipv4 <<<"$desktop_after")"
-check "--replace swaps the public key" test "$desktop_before" != "$desktop_after"
+    "$old_ipv4 $old_ipv6" = \
+    "$(server peer show wg-e2e desktop | sed -n 's/^ *IPv4: *//p') $(server peer show wg-e2e desktop | sed -n 's/^ *IPv6: *//p')"
+check "--replace swaps the public key" test -n "$new_key" -a "$new_key" != "$old_key"
+check "--replace removes the old key from the kernel" bash -c "! wg show wg-e2e peers | grep -qxF '$old_key'"
+check "--replace installs the new key in the kernel" bash -c "wg show wg-e2e peers | grep -qxF '$new_key'"
 
 printf 'y\n' | server peer register wg-e2e --listen "$SERVER_IP:52001" >"$WORK/server.out" 2>&1 &
 server_pid=$!
