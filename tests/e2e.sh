@@ -94,6 +94,15 @@ check "--no-preshared-key omits key" bash -c "! grep -q PresharedKey '$WORK/desk
 register laptop y
 check "duplicate name is rejected" grep -q "already registered" "$WORK/client.out"
 
+desktop_before=$(grep -A4 '^\[networks.wg-e2e.peers.desktop\]' "$CONFIG")
+rm "$WORK/desktop.conf"
+register desktop y --replace
+desktop_after=$(grep -A4 '^\[networks.wg-e2e.peers.desktop\]' "$CONFIG")
+check "--replace adds a preshared key" grep -q '^PresharedKey = ' "$WORK/desktop.conf"
+check "--replace keeps the addresses" test \
+    "$(grep ipv4 <<<"$desktop_before")" = "$(grep ipv4 <<<"$desktop_after")"
+check "--replace swaps the public key" test "$desktop_before" != "$desktop_after"
+
 printf 'y\n' | server peer register wg-e2e --listen "$SERVER_IP:52001" >"$WORK/server.out" 2>&1 &
 server_pid=$!
 sleep 1

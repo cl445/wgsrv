@@ -1,4 +1,5 @@
 use crate::Result;
+use crate::client::DEFAULT_REGISTRATION_PORT;
 use crate::config::{ConfigStore, Network, validate_interface_name};
 use crate::netlink::{Interface, with_netlink_handle};
 use crate::prompt::Prompt;
@@ -185,11 +186,7 @@ pub fn peer_list(store: &ConfigStore, network_name: &str) -> Result<()> {
 
 pub fn peer_show(store: &ConfigStore, network_name: &str, peer_name: &str) -> Result<()> {
     let config = store.load()?;
-    let peer = config
-        .network(network_name)?
-        .peers
-        .get(peer_name)
-        .ok_or_else(|| format!("Unknown peer {}", peer_name))?;
+    let peer = config.network(network_name)?.peer(peer_name)?;
     println!("Peer {} in {}", peer_name, network_name);
     println!("  Public key:    {}", peer.public_key.to_base64());
     println!("  IPv4:          {}", peer.ipv4);
@@ -207,11 +204,7 @@ pub fn peer_delete(
     prompt: &mut dyn Prompt,
 ) -> Result<()> {
     let config = store.load()?;
-    let peer = config
-        .network(network_name)?
-        .peers
-        .get(peer_name)
-        .ok_or_else(|| format!("Unknown peer {}", peer_name))?;
+    let peer = config.network(network_name)?.peer(peer_name)?;
     if !prompt.confirm(&format!(
         "Delete peer {} with public key {}?",
         peer_name,
@@ -226,11 +219,16 @@ pub fn peer_delete(
     })
 }
 
+pub struct RegisterOptions {
+    pub listen: Option<SocketAddr>,
+    pub preshared_key: bool,
+    pub replace: bool,
+}
+
 pub fn peer_register(
     store: &ConfigStore,
     network_name: &str,
-    listen: Option<SocketAddr>,
-    preshared_key: bool,
+    options: &RegisterOptions,
     prompt: &mut dyn Prompt,
 ) -> Result<()> {
     store.load()?.network(network_name)?;
@@ -238,9 +236,11 @@ pub fn peer_register(
         store,
         wireguard: &Kernel,
         network: network_name,
-        preshared_key,
+        preshared_key: options.preshared_key,
+        replace: options.replace,
     };
-    match listen {
+    prompt.say(&client_command_hint(network_name, options.listen));
+    match options.listen {
         None => serve_manual(&registrar, prompt),
         Some(address) => serve_tcp(
             &registrar,
@@ -248,6 +248,23 @@ pub fn peer_register(
             prompt,
             &TcpOptions::default(),
         ),
+    }
+}
+
+fn client_command_hint(network_name: &str, listen: Option<SocketAddr>) -> String {
+    match listen {
+        None => "On the client, run: wgsrv client register --manual <server> <name>".to_string(),
+        Some(address) => {
+            let server = if address.port() == DEFAULT_REGISTRATION_PORT {
+                "<server>".to_string()
+            } else {
+                format!("<server>:{}", address.port())
+            };
+            format!(
+                "On the client, run: sudo wgsrv client register {} <name> --output /etc/wireguard/{}.conf --enable --restart",
+                server, network_name
+            )
+        }
     }
 }
 
@@ -308,6 +325,16 @@ mod tests {
             handshake_age(now, Some(now - Duration::from_secs(90))),
             Some(90)
         );
+    }
+
+    #[test]
+    fn suggests_matching_client_command() {
+        let default = client_command_hint("wg0", Some("0.0.0.0:52001".parse().unwrap()));
+        let custom = client_command_hint("wg0", Some("0.0.0.0:4000".parse().unwrap()));
+
+        assert!(default.contains("register <server> <name> --output /etc/wireguard/wg0.conf"));
+        assert!(custom.contains("<server>:4000"));
+        assert!(client_command_hint("wg0", None).contains("--manual"));
     }
 
     #[test]

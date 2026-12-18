@@ -71,12 +71,11 @@ pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Default)]
     pub struct Fake {
         pub peers: Mutex<BTreeMap<String, Peer>>,
-        pub fail_add: AtomicBool,
+        pub failing_adds: Mutex<usize>,
     }
 
     impl Fake {
@@ -86,20 +85,29 @@ pub(crate) mod tests {
                 .clone()
         }
 
+        pub fn contains(&self, public_key: &Key) -> bool {
+            self.peers
+                .lock()
+                .unwrap()
+                .contains_key(&public_key.to_base64())
+        }
+
         pub fn len(&self) -> usize {
             self.peers.lock().unwrap().len()
         }
 
         pub fn failing() -> Self {
             let fake = Self::default();
-            fake.fail_add.store(true, Ordering::SeqCst);
+            *fake.failing_adds.lock().unwrap() = 1;
             fake
         }
     }
 
     impl WireGuard for Fake {
         fn add_peer(&self, _interface: &str, peer: &Peer) -> Result<()> {
-            if self.fail_add.load(Ordering::SeqCst) {
+            let mut failing_adds = self.failing_adds.lock().unwrap();
+            if *failing_adds > 0 {
+                *failing_adds -= 1;
                 return Err("kernel refused peer".into());
             }
             self.peers

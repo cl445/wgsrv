@@ -9,6 +9,7 @@ license = "MIT"
 [dependencies]
 base64 = "0.23.1"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 ipnetwork = { version = "0.21", features = ["serde"] }
 ml-kem = { version = "0.3.3", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
