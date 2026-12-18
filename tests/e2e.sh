@@ -7,10 +7,12 @@ WORK=$(mktemp -d)
 CONFIG="$WORK/wgsrv.toml"
 SERVER_IP=192.168.77.1
 CLIENT_IP=192.168.77.2
+TUNNEL_CONFIG=/etc/wireguard/wgsrve2e0.conf
 FAILURES=0
 
 cleanup() {
-    ip netns exec wgsrv-client wg-quick down "$WORK/wgc0.conf" >/dev/null 2>&1 || true
+    ip netns exec wgsrv-client wg-quick down "$TUNNEL_CONFIG" >/dev/null 2>&1 || true
+    rm -f "$TUNNEL_CONFIG"
     ip netns del wgsrv-client 2>/dev/null || true
     ip link del veth-wgsrv 2>/dev/null || true
     ip link del wg-e2e 2>/dev/null || true
@@ -31,7 +33,7 @@ check() {
 
 server() { "$BIN" --config "$CONFIG" "$@"; }
 tunnel() {
-    if ! ip netns exec wgsrv-client wg-quick "$1" "$WORK/wgc0.conf" >"$WORK/wg-quick.log" 2>&1; then
+    if ! ip netns exec wgsrv-client wg-quick "$1" "$TUNNEL_CONFIG" >"$WORK/wg-quick.log" 2>&1; then
         fail "wg-quick $1"
         cat "$WORK/wg-quick.log"
     fi
@@ -72,16 +74,18 @@ client_pub=$(sed -n 's/^PrivateKey = //p' "$WORK/laptop.conf" | wg pubkey)
 kernel_psk=$(wg show wg-e2e preshared-keys | awk -v key="$client_pub" '$1 == key { print $2 }')
 check "preshared key matches kernel" test -n "$client_psk" -a "$client_psk" = "$kernel_psk"
 
-cp "$WORK/laptop.conf" "$WORK/wgc0.conf"
+mkdir -p /etc/wireguard
+install -m 600 "$WORK/laptop.conf" "$TUNNEL_CONFIG"
 tunnel up
 check "tunnel works over IPv4" bash -c "ip netns exec wgsrv-client ping -c 1 -W 3 10.77.0.1 >/dev/null"
 check "tunnel works over IPv6" bash -c "ip netns exec wgsrv-client ping -c 1 -W 3 fd77::1 >/dev/null"
 check "handshake used the preshared key" bash -c "wg show wg-e2e latest-handshakes | awk -v key='$client_pub' '\$1 == key && \$2 > 0' | grep -q ."
 tunnel down
 
-sed "s|^PresharedKey = .*|PresharedKey = $(wg genpsk)|" "$WORK/laptop.conf" >"$WORK/wgc0.conf"
+sed "s|^PresharedKey = .*|PresharedKey = $(wg genpsk)|" "$WORK/laptop.conf" >"$TUNNEL_CONFIG"
 tunnel up
-check "wrong preshared key blocks the tunnel" bash -c "! ip netns exec wgsrv-client ping -c 1 -W 3 10.77.0.1 >/dev/null"
+check "wrong preshared key blocks the tunnel" bash -c \
+    "ip netns exec wgsrv-client wg show wgsrve2e0 >/dev/null && ! ip netns exec wgsrv-client ping -c 1 -W 3 10.77.0.1 >/dev/null"
 tunnel down
 
 register desktop y --no-preshared-key
