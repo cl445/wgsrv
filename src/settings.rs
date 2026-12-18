@@ -128,7 +128,7 @@ fn temp_path_for(target: &Path) -> Result<PathBuf, Box<dyn Error>> {
 
 fn persist_atomic(settings: &Settings, temp: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
     {
-        let file = OpenOptions::new().write(true).create_new(true).open(temp)?;
+        let file = open_private_file(temp)?;
         let writer = BufWriter::new(file);
         write_settings(writer, settings)?;
     }
@@ -136,6 +136,14 @@ fn persist_atomic(settings: &Settings, temp: &Path, target: &Path) -> Result<(),
     fs::rename(temp, target)?;
     sync_parent_dir(target)?;
     Ok(())
+}
+
+fn open_private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 fn write_settings(
@@ -161,4 +169,92 @@ fn sync_parent_dir(target: &Path) -> Result<(), Box<dyn Error>> {
 #[cfg(not(unix))]
 fn sync_parent_dir(_target: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "wgsrv-{}-{}-{}",
+            name,
+            std::process::id(),
+            timestamp
+        ))
+    }
+
+    #[test]
+    fn persist_rejects_missing_filename() {
+        let settings = Settings {
+            filename: String::new(),
+            networks: HashMap::new(),
+        };
+
+        assert!(settings.persist().is_err());
+    }
+
+    #[test]
+    fn persist_writes_settings_file() {
+        let dir = test_dir("persist");
+        fs::create_dir(&dir).unwrap();
+        let filename = dir.join("settings.json");
+        let settings = Settings {
+            filename: filename.to_string_lossy().to_string(),
+            networks: HashMap::new(),
+        };
+
+        settings.persist().unwrap();
+
+        let persisted = fs::read_to_string(&filename).unwrap();
+        assert!(persisted.contains("\"networks\""));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_persist_leaves_existing_file_unchanged() {
+        let dir = test_dir("failed-persist");
+        fs::create_dir(&dir).unwrap();
+        let filename = dir.join("settings.json");
+        fs::write(&filename, "original").unwrap();
+        let settings = Settings {
+            filename: filename.to_string_lossy().to_string(),
+            networks: HashMap::new(),
+        };
+        let temp = dir.join("settings.tmp");
+
+        let result = persist_atomic(&settings, &temp, &dir);
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&filename).unwrap(), "original");
+        let _ = fs::remove_file(temp);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_restricts_settings_file_to_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("permissions");
+        fs::create_dir(&dir).unwrap();
+        let filename = dir.join("settings.json");
+        fs::write(&filename, "{}").unwrap();
+        fs::set_permissions(&filename, fs::Permissions::from_mode(0o644)).unwrap();
+        let settings = Settings {
+            filename: filename.to_string_lossy().to_string(),
+            networks: HashMap::new(),
+        };
+
+        settings.persist().unwrap();
+
+        let mode = fs::metadata(&filename).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
