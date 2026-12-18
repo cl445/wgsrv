@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Cursor};
 use wireguard_control::Key;
 
 pub const PROTOCOL: &str = "WGSRV-PQ/2";
-pub const PROJECT_URL: &str = "https://github.com/cl445/wgsrv";
+pub const RELEASES_URL: &str = "https://github.com/cl445/wgsrv/releases";
 pub const REQUEST_BEGIN: &str = "-----BEGIN WGSRV-PQ/2 REQUEST-----";
 pub const REQUEST_END: &str = "-----END WGSRV-PQ/2 REQUEST-----";
 pub const RESPONSE_BEGIN: &str = "-----BEGIN WGSRV-PQ/2 RESPONSE-----";
@@ -28,8 +28,8 @@ impl fmt::Display for MessageError {
         match self {
             MessageError::ProtocolMismatch => write!(
                 f,
-                "The other side does not speak {}, install wgsrv from {} on both sides",
-                PROTOCOL, PROJECT_URL
+                "The other side does not speak {}, install the same wgsrv release from {} on both sides",
+                PROTOCOL, RELEASES_URL
             ),
             MessageError::Invalid(reason) => write!(f, "Invalid message: {}", reason),
             MessageError::Io(e) if is_timeout(e) => write!(f, "Timed out waiting for message"),
