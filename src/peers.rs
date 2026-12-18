@@ -41,7 +41,7 @@ pub enum Command {
         listen: SocketAddr,
 
         #[arg(long)]
-        preshared_key: bool,
+        no_preshared_key: bool,
 
         #[arg(long)]
         manual: bool,
@@ -63,9 +63,9 @@ impl Command {
             Command::Register {
                 network,
                 listen,
-                preshared_key,
+                no_preshared_key,
                 manual,
-            } => register(settings, network, listen, preshared_key, manual),
+            } => register(settings, network, listen, !no_preshared_key, manual),
             Command::Show { network, peer } => show(&settings, network, peer),
         }
     }

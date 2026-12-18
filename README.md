@@ -1,5 +1,7 @@
 # wgsrv
 
+This is a maintained fork of [swillner/wgsrv](https://github.com/swillner/wgsrv).
+
 `wgsrv` is a small helper for running a WireGuard server with a JSON
 configuration file. Its main job is to make client registration less annoying:
 run one command on the server, run one script on the client, and the client key
@@ -83,12 +85,14 @@ address:
 sudo wgsrv peer register --listen 127.0.0.1:52001 wg0
 ```
 
-If you want a WireGuard preshared key for this client, add
-`--preshared-key`:
+Each new peer gets a WireGuard preshared key. To register a peer without one,
+add `--no-preshared-key`:
 
 ```sh
-sudo wgsrv peer register --preshared-key wg0
+sudo wgsrv peer register --no-preshared-key wg0
 ```
+
+Peers registered without a preshared key keep working unchanged.
 
 The registration connection is not encrypted, so the preshared key is never
 sent over it. Instead, the client sends an ML-KEM-768 public key, the server
@@ -126,8 +130,8 @@ scripts/register-client.sh --manual server.example.org laptop
 
 The client script prints a request block with the peer name and public key.
 Paste that on the server. The server registers the peer and prints a config
-block to paste back on the client. With `--preshared-key`, manual mode includes
-the actual preshared key in that copied config block.
+block to paste back on the client. Unless you pass `--no-preshared-key`, manual
+mode includes the actual preshared key in that copied config block.
 
 If you choose to install the config, the script writes it with mode `600`. For
 configs under `/etc/wireguard/*.conf`, it can also restart the matching
