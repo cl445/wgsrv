@@ -56,12 +56,15 @@ jobs:
           name="wgsrv-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
           mkdir "$name"
           cp "target/${{ matrix.target }}/release/wgsrv" README.md LICENSE wgsrv.service "$name/"
-          tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          if ! command -v zstd >/dev/null; then
+            if command -v brew >/dev/null; then brew install zstd; else sudo apt-get install -y zstd; fi
+          fi
+          tar cf - "$name" | zstd -19 -q -o "$name.tar.zst"
+          shasum -a 256 "$name.tar.zst" > "$name.tar.zst.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: wgsrv-*.tar.gz*
+          path: wgsrv-*.tar.zst*
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

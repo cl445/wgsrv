@@ -27,3 +27,6 @@ futures = "0.3"
 rtnetlink = "0.21"
 termion = "4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.release]
+strip = true

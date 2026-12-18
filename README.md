@@ -31,11 +31,13 @@ verification code, and the client is connected.
 ## Install
 
 Download the archive for your platform from the
-[releases](https://github.com/cl445/wgsrv/releases) and check it:
+[releases](https://github.com/cl445/wgsrv/releases), check it and unpack it.
+The archives are compressed with zstd, so install `zstd` first if it is
+missing (`apt install zstd`, `brew install zstd`):
 
 ```sh
-sha256sum -c wgsrv-v0.4.0-x86_64-unknown-linux-musl.tar.gz.sha256
-tar xzf wgsrv-v0.4.0-x86_64-unknown-linux-musl.tar.gz
+sha256sum -c wgsrv-v0.4.0-x86_64-unknown-linux-musl.tar.zst.sha256
+zstd -dc wgsrv-v0.4.0-x86_64-unknown-linux-musl.tar.zst | tar xf -
 sudo install -m 755 wgsrv-v0.4.0-x86_64-unknown-linux-musl/wgsrv /usr/local/bin/wgsrv
 ```
 
