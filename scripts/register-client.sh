@@ -215,7 +215,8 @@ read_until_marker() {
     fi
 
     while IFS= read -r line; do
-        line=${line%$'\r'}
+        line=${line#"${line%%[![:space:]]*}"}
+        line=${line%"${line##*[![:space:]]}"}
         block+="$line"$'\n'
         if [[ $line == "$end_marker" ]]; then
             printf '%s' "$block"

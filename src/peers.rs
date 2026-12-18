@@ -159,7 +159,7 @@ fn read_manual_request_block<R: BufRead>(reader: &mut R) -> Result<String, Box<d
             break;
         }
         block.push_str(&line);
-        let line = line.trim_end_matches(['\r', '\n']);
+        let line = line.trim();
         if line == MANUAL_REQUEST_END {
             return Ok(block);
         }
@@ -824,6 +824,19 @@ mod tests {
         let mut reader = Cursor::new(format!("{PROTOCOL}\nName: laptop\n"));
 
         assert!(read_tcp_request(&mut reader).is_err());
+    }
+
+    #[test]
+    fn accepts_manual_request_block_with_surrounding_whitespace() {
+        let block = format!(
+            "  {MANUAL_REQUEST_BEGIN}  \r\n  Name: laptop\n\tPublicKey: {} \n  {MANUAL_REQUEST_END}  \r\n",
+            Key::zero().to_base64()
+        );
+
+        let block = read_manual_request_block(&mut Cursor::new(block)).unwrap();
+        let request = parse_manual_request_block(&block).unwrap();
+
+        assert_eq!(request.peer_name, "laptop");
     }
 
     #[test]
