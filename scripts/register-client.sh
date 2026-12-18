@@ -8,6 +8,10 @@ MANUAL_REQUEST_BEGIN='-----BEGIN WGSRV CLIENT REQUEST-----'
 MANUAL_REQUEST_END='-----END WGSRV CLIENT REQUEST-----'
 MANUAL_CONFIG_BEGIN='-----BEGIN WGSRV CLIENT CONFIG-----'
 MANUAL_CONFIG_END='-----END WGSRV CLIENT CONFIG-----'
+PROTOCOL_V2='WGSRV/2'
+KEM_TRANSCRIPT_LABEL='wgsrv-kem-v1'
+KEM_PSK_LABEL='wgsrv-psk-v1'
+KEM_DIR=''
 
 usage() {
     printf 'Usage: %s [--manual] HOST[:PORT] PEER_NAME\n' "${0##*/}" >&2
@@ -103,24 +107,99 @@ resolve_endpoint_host() {
     printf '%s\n' "$host"
 }
 
+kem_supported() {
+    command -v openssl >/dev/null 2>&1 &&
+        openssl list -kem-algorithms 2>/dev/null | grep -q 'ML-KEM-768'
+}
+
+cleanup_kem_dir() {
+    [[ -z "$KEM_DIR" ]] || rm -rf "$KEM_DIR"
+}
+
+base64_decode_to() {
+    printf '%s' "$1" | openssl base64 -d -A >"$2"
+}
+
+hex_of() {
+    od -An -v -tx1 "$1" | tr -d ' \n'
+}
+
 register_peer() {
-    local err_file nc_status
+    local err_file nc_status raw line header_done=false kem_ciphertext=''
+    local server_public_key transcript code psk
     need_command nc
     need_command timeout
 
-    err_file=$(mktemp)
+    KEM_DIR=$(mktemp -d)
+    trap cleanup_kem_dir EXIT
+    (
+        umask 077
+        openssl genpkey -algorithm ML-KEM-768 -out "$KEM_DIR/kem.pem" 2>/dev/null
+    ) || die "Could not generate ML-KEM-768 key"
+    openssl pkey -in "$KEM_DIR/kem.pem" -pubout -outform DER -out "$KEM_DIR/kem.pub.der" ||
+        die "Could not export ML-KEM-768 public key"
 
-    if RESPONSE=$(printf '%s\n%s\n' "$PEER_NAME" "$PUBLIC_KEY" | timeout 30 nc "$HOST" "$PORT" 2>"$err_file"); then
+    err_file="$KEM_DIR/nc.err"
+    if raw=$(printf '%s\nName: %s\nPublicKey: %s\nKemKey: %s\n\n' \
+        "$PROTOCOL_V2" "$PEER_NAME" "$PUBLIC_KEY" \
+        "$(openssl base64 -A -in "$KEM_DIR/kem.pub.der")" |
+        timeout 30 nc "$HOST" "$PORT" 2>"$err_file"); then
         :
     else
         nc_status=$?
         cat "$err_file" >&2
-        rm -f "$err_file"
         die "Could not register peer with $HOST:$PORT (exit $nc_status)"
     fi
+    [[ -n "$raw" ]] || die "Server returned an empty configuration"
 
-    rm -f "$err_file"
-    [[ -n "$RESPONSE" ]] || die "Server returned an empty configuration"
+    RESPONSE=''
+    while IFS= read -r line; do
+        if [[ $header_done == true ]]; then
+            RESPONSE+="$line"$'\n'
+        elif [[ -z "$line" ]]; then
+            header_done=true
+        elif [[ $line == KemCiphertext:* ]]; then
+            kem_ciphertext=${line#KemCiphertext:}
+            kem_ciphertext=${kem_ciphertext# }
+        fi
+    done <<<"$raw"
+    RESPONSE=${RESPONSE%$'\n'}
+    [[ $header_done == true && -n "$RESPONSE" ]] || die "Malformed server response"
+
+    server_public_key=$(sed -n 's/^PublicKey = //p' <<<"$RESPONSE")
+    [[ -n "$server_public_key" ]] || die "Server response contains no public key"
+
+    : >"$KEM_DIR/ct.bin"
+    if [[ -n "$kem_ciphertext" ]]; then
+        base64_decode_to "$kem_ciphertext" "$KEM_DIR/ct.bin"
+        openssl pkeyutl -decap -inkey "$KEM_DIR/kem.pem" -in "$KEM_DIR/ct.bin" \
+            -secret "$KEM_DIR/ss.bin" 2>/dev/null || die "Could not decapsulate server ciphertext"
+    fi
+
+    {
+        printf '%s' "$KEM_TRANSCRIPT_LABEL"
+        printf '%s' "$PUBLIC_KEY" | openssl base64 -d -A
+        cat "$KEM_DIR/kem.pub.der"
+        printf '%s' "$server_public_key" | openssl base64 -d -A
+        cat "$KEM_DIR/ct.bin"
+    } >"$KEM_DIR/transcript.bin"
+    openssl dgst -sha256 -binary -out "$KEM_DIR/transcript.sha256" "$KEM_DIR/transcript.bin"
+    transcript=$(hex_of "$KEM_DIR/transcript.sha256")
+    code=$(printf '%s' "${transcript:0:12}" | tr 'a-f' 'A-F')
+    code="${code:0:4}-${code:4:4}-${code:8:4}"
+
+    if [[ -n "$kem_ciphertext" ]]; then
+        psk=$({
+            printf '%s' "$KEM_PSK_LABEL"
+            cat "$KEM_DIR/ss.bin" "$KEM_DIR/transcript.sha256"
+        } | openssl dgst -sha256 -binary | openssl base64 -A)
+        RESPONSE=${RESPONSE//PresharedKey = PRESHARED_KEY/PresharedKey = $psk}
+    fi
+    cleanup_kem_dir
+
+    info "Verification code: $code"
+    ask_user "Does the server show the same verification code?" "n" ||
+        die "Verification code mismatch: do not use this configuration and delete the peer on the server"
 }
 
 read_until_marker() {
@@ -224,17 +303,14 @@ if [[ $MANUAL == true ]]; then
     info "Adding peer $PEER_NAME to $HOST:$PORT manually with public key $PUBLIC_KEY"
     manual_register_peer
 else
+    kem_supported || die "OpenSSL 3.5 or newer with ML-KEM-768 is required (or use --manual)"
     info "Adding peer $PEER_NAME to $HOST:$PORT with public key $PUBLIC_KEY - please confirm on server..."
     register_peer
 fi
 
 RESPONSE=${RESPONSE//PRIVATE_KEY/$PRIVATE_KEY}
 RESPONSE=${RESPONSE//HOST_IP/$ENDPOINT_HOST}
-if [[ $RESPONSE == *'PresharedKey = PRESHARED_KEY'* ]]; then
-    PRESHARED_KEY=$(prompt "Preshared key shown on the server" "")
-    [[ -n "$PRESHARED_KEY" ]] || die "Preshared key is required"
-    RESPONSE=${RESPONSE//PRESHARED_KEY/$PRESHARED_KEY}
-fi
+[[ $RESPONSE != *'PresharedKey = PRESHARED_KEY'* ]] || die "Could not derive the preshared key"
 
 info "Received configuration:"
 printf '%s\n' "$RESPONSE"

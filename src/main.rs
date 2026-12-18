@@ -1,4 +1,5 @@
 mod helpers;
+mod kem;
 mod networks;
 mod peers;
 mod settings;

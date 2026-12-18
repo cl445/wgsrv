@@ -31,7 +31,7 @@ sudo install -m 755 target/release/wgsrv /usr/bin/wgsrv
 ```
 
 The client helper script expects the usual WireGuard tools plus `nc`, `timeout`,
-`sudo`, `install`, and `mktemp`.
+`sudo`, `install`, `mktemp`, and OpenSSL 3.5 or newer for ML-KEM-768.
 
 ## Server Setup
 
@@ -90,9 +90,19 @@ If you want a WireGuard preshared key for this client, add
 sudo wgsrv peer register --preshared-key wg0
 ```
 
-The server will ask whether to send the preshared key over the registration
-connection. That connection is not encrypted. If you answer no, the server
-prints the key locally and the client script asks you to paste it.
+The registration connection is not encrypted, so the preshared key is never
+sent over it. Instead, the client sends an ML-KEM-768 public key, the server
+answers with a ciphertext, and both sides derive the preshared key from the
+shared secret inside it. Someone recording the connection cannot recover the
+key, not even with a future quantum computer.
+
+Both sides then print a short verification code such as `4F2A-91C3-0B7E`. The
+client script only continues if you confirm that the server shows the same
+code. A mismatch means someone tampered with the connection: discard the client
+config and remove the peer with `wgsrv peer delete`.
+
+Clients need the current `register-client.sh`. The server rejects
+registrations from older versions of the script.
 
 On the client, run:
 

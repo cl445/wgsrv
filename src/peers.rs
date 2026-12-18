@@ -1,4 +1,5 @@
 use crate::helpers::{get_nth_ip, user_confirm};
+use crate::kem::{self, ClientKemKey};
 use crate::settings::{NetworkConf, PeerConf, Settings};
 use clap::Subcommand;
 use ipnetwork::IpNetwork;
@@ -15,6 +16,9 @@ const MANUAL_REQUEST_BEGIN: &str = "-----BEGIN WGSRV CLIENT REQUEST-----";
 const MANUAL_REQUEST_END: &str = "-----END WGSRV CLIENT REQUEST-----";
 const MANUAL_CONFIG_BEGIN: &str = "-----BEGIN WGSRV CLIENT CONFIG-----";
 const MANUAL_CONFIG_END: &str = "-----END WGSRV CLIENT CONFIG-----";
+const PROTOCOL_V2: &str = "WGSRV/2";
+const MAX_REQUEST_HEADERS: usize = 16;
+const PRESHARED_KEY_PLACEHOLDER: &str = "PRESHARED_KEY";
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -78,6 +82,12 @@ struct PendingPeer {
 struct ManualClientRequest {
     peer_name: String,
     public_key: Key,
+}
+
+struct TcpClientRequest {
+    peer_name: String,
+    public_key: Key,
+    kem_key: ClientKemKey,
 }
 
 fn delete(
@@ -179,6 +189,37 @@ fn parse_manual_request_block(block: &str) -> Result<ManualClientRequest, Box<dy
         peer_name: peer_name.ok_or("Missing peer name in client request")?,
         public_key: public_key.ok_or("Missing public key in client request")?,
     })
+}
+
+fn read_tcp_request<R: BufRead>(reader: &mut R) -> Result<TcpClientRequest, Box<dyn Error>> {
+    if read_required_line(reader, "protocol version")? != PROTOCOL_V2 {
+        return Err("Unsupported client, please update scripts/register-client.sh".into());
+    }
+
+    let mut peer_name = None;
+    let mut public_key = None;
+    let mut kem_key = None;
+    for _ in 0..MAX_REQUEST_HEADERS {
+        let line = read_required_line(reader, "end of request")?;
+        if line.is_empty() {
+            return Ok(TcpClientRequest {
+                peer_name: peer_name.ok_or("Missing peer name in client request")?,
+                public_key: public_key.ok_or("Missing public key in client request")?,
+                kem_key: kem_key.ok_or("Missing KEM key in client request")?,
+            });
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or("Malformed header in client request")?;
+        let value = value.trim();
+        match name {
+            "Name" => peer_name = Some(value.to_string()),
+            "PublicKey" => public_key = Some(Key::from_base64(value)?),
+            "KemKey" => kem_key = Some(ClientKemKey::from_base64(value)?),
+            _ => {}
+        }
+    }
+    Err("Too many headers in client request".into())
 }
 
 fn first_available_peer_id(used_ids: impl IntoIterator<Item = u32>) -> Result<u32, Box<dyn Error>> {
@@ -382,42 +423,48 @@ fn register_tcp(
             println!("Peer connected");
             let mut reader = BufReader::new(socket.try_clone()?);
 
-            let peer_name = read_required_line(&mut reader, "peer name")?;
-
-            let peer_public_key = {
-                let peer_public_key = read_required_line(&mut reader, "peer public key")?;
-                Key::from_base64(&peer_public_key)?
-            };
-
-            let peer = prepare_peer(network, peer_name, peer_public_key)?;
-            let preshared_key = use_preshared_key.then(Key::generate_preshared);
+            let request = read_tcp_request(&mut reader)?;
+            let peer = prepare_peer(network, request.peer_name, request.public_key)?;
 
             confirm_peer_registration(&peer)?;
 
-            let preshared_key_for_client = if let Some(key) = &preshared_key {
-                if user_confirm("Send preshared key over the unencrypted registration connection?")
-                {
-                    Some(key.to_base64())
-                } else {
-                    println!("Preshared key for {}: {}", peer.name, key.to_base64());
-                    println!("Copy this key to the client out of band.");
-                    Some("PRESHARED_KEY".to_string())
-                }
+            let server_public_key = network.private_key.get_public();
+            let exchange = kem::server_exchange(
+                &peer.public_key,
+                &request.kem_key,
+                &server_public_key,
+                use_preshared_key,
+            );
+            println!("Verification code: {}", exchange.verification_code);
+            println!(
+                "The client must show the same code. If it does not, delete peer {} again.",
+                peer.name
+            );
+            let response_header = if exchange.ciphertext.is_empty() {
+                "\n".to_string()
             } else {
-                None
+                format!(
+                    "KemCiphertext: {}\n\n",
+                    kem::encode_ciphertext(&exchange.ciphertext)
+                )
             };
+            let preshared_key = exchange.preshared_key;
+            let preshared_key_for_client =
+                preshared_key.as_ref().map(|_| PRESHARED_KEY_PLACEHOLDER);
 
-            let public_key = network.private_key.get_public();
             let config = render_client_config(
                 &peer.ip4,
                 &peer.ip6,
-                &public_key,
+                &server_public_key,
                 &IpNetwork::V4(network.net4),
                 &IpNetwork::V6(network.net6),
                 network.port,
-                preshared_key_for_client.as_deref(),
+                preshared_key_for_client,
             );
-            BufWriter::new(socket.try_clone()?).write_all(config.as_bytes())?;
+            let mut writer = BufWriter::new(socket.try_clone()?);
+            writer.write_all(response_header.as_bytes())?;
+            writer.write_all(config.as_bytes())?;
+            writer.flush()?;
 
             apply_peer(&network_name, network, peer, preshared_key)?;
             settings.persist()
@@ -565,6 +612,48 @@ mod tests {
         );
 
         assert!(config.contains("PresharedKey = PRESHARED_KEY\n"));
+    }
+
+    #[test]
+    fn rejects_legacy_tcp_request() {
+        let mut reader = Cursor::new(format!("laptop\n{}\n", Key::zero().to_base64()));
+
+        assert!(read_tcp_request(&mut reader).is_err());
+    }
+
+    #[test]
+    fn reads_v2_tcp_request_with_kem_key() {
+        use base64::Engine;
+        use ml_kem::kem::Kem;
+        use ml_kem::pkcs8::EncodePublicKey;
+        let (_, encapsulation_key) = ml_kem::MlKem768::generate_keypair();
+        let der = encapsulation_key.to_public_key_der().unwrap();
+        let kem_key = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+        let mut reader = Cursor::new(format!(
+            "{PROTOCOL_V2}\nName: laptop\nPublicKey: {}\nKemKey: {kem_key}\n\n",
+            Key::zero().to_base64()
+        ));
+
+        let request = read_tcp_request(&mut reader).unwrap();
+
+        assert_eq!(request.peer_name, "laptop");
+    }
+
+    #[test]
+    fn rejects_v2_tcp_request_without_kem_key() {
+        let mut reader = Cursor::new(format!(
+            "{PROTOCOL_V2}\nName: laptop\nPublicKey: {}\n\n",
+            Key::zero().to_base64()
+        ));
+
+        assert!(read_tcp_request(&mut reader).is_err());
+    }
+
+    #[test]
+    fn rejects_unterminated_v2_tcp_request() {
+        let mut reader = Cursor::new(format!("{PROTOCOL_V2}\nName: laptop\n"));
+
+        assert!(read_tcp_request(&mut reader).is_err());
     }
 
     #[test]
