@@ -1,10 +1,14 @@
 [package]
 name = "wgsrv"
-authors = ["Sven Willner <sven.willner@gmail.com>"]
+authors = [
+    "Sven Willner <sven.willner@gmail.com>",
+    "Claas Flint <claas.flint@akator.de>",
+]
 version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
+repository = "https://github.com/cl445/wgsrv"
 
 [dependencies]
 base64 = "0.23.1"

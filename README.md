@@ -1,126 +1,164 @@
 # wgsrv
 
-This is a maintained fork of [swillner/wgsrv](https://github.com/swillner/wgsrv).
+`wgsrv` runs a WireGuard server and registers clients with one command on each
+side. You copy no keys by hand. Every peer gets a preshared key that both sides
+negotiate with ML-KEM-768, so recorded traffic stays protected against a future
+quantum computer.
 
-`wgsrv` runs a WireGuard server from a single configuration file and
-registers clients with one command on the server and one on the client. The
-client gets a working config, and you don't copy public keys back and forth.
+There is no daemon and no database: one binary, one TOML file, and the kernel's
+WireGuard. This is a maintained fork of
+[swillner/wgsrv](https://github.com/swillner/wgsrv).
 
-It is intentionally simple. There is no daemon and no database. The server state
-lives in `/etc/wireguard/wgsrv.toml` unless you pass another path with
-`--config`.
+## Quick Start
 
-## What It Does
+On the server, create a network and wait for a client:
 
-- creates and removes WireGuard networks and brings them up and down
-- allocates peer addresses from the configured IPv4 and IPv6 networks
-- registers clients over a short-lived TCP connection or by copy and paste
-- gives every new peer a preshared key that both sides derive with ML-KEM-768,
-  so recorded traffic stays protected against future quantum computers
+```sh
+sudo wgsrv network add wg0 --ipv4 10.23.0.0/24 --ipv6 fd23::/64 51820
+sudo wgsrv peer register wg0
+```
 
-The same binary is server and client. The server commands (`network`, `peer`)
-need Linux and root. The client command (`client`) also runs on macOS.
+On the client, register and install the tunnel:
+
+```sh
+sudo wgsrv client register vpn.example.org laptop \
+    --output /etc/wireguard/wg0.conf --enable --restart
+```
+
+Confirm the request on the server, check that both sides show the same
+verification code, and the client is connected.
 
 ## Install
 
 Download the archive for your platform from the
-[releases](https://github.com/cl445/wgsrv/releases), check it against its
-`.sha256` file and install the binary:
+[releases](https://github.com/cl445/wgsrv/releases) and check it:
 
 ```sh
+sha256sum -c wgsrv-v0.4.0-x86_64-unknown-linux-musl.tar.gz.sha256
 tar xzf wgsrv-v0.4.0-x86_64-unknown-linux-musl.tar.gz
-sudo install -m 755 wgsrv-v0.4.0-x86_64-unknown-linux-musl/wgsrv /usr/bin/wgsrv
+sudo install -m 755 wgsrv-v0.4.0-x86_64-unknown-linux-musl/wgsrv /usr/local/bin/wgsrv
 ```
 
-The Linux binaries are statically linked and run on any distribution. Install
-the same version on the server and on every client.
+| Platform | Archive | Can run |
+|---|---|---|
+| Linux x86_64 | `x86_64-unknown-linux-musl` | server and client |
+| Linux ARM64 | `aarch64-unknown-linux-musl` | server and client |
+| macOS Apple Silicon | `aarch64-apple-darwin` | client |
+| macOS Intel | `x86_64-apple-darwin` | client |
 
-To build from source instead:
+The Linux binaries are statically linked and run on any distribution. On macOS,
+use `shasum -a 256 -c` instead of `sha256sum -c`.
+
+Use the same version on the server and on all clients. A client and a server
+from different protocol versions refuse to talk to each other and say so.
+
+To build from source, install Rust 1.89 or newer and run:
 
 ```sh
 cargo build --release
-sudo install -m 755 target/release/wgsrv /usr/bin/wgsrv
+sudo install -m 755 target/release/wgsrv /usr/local/bin/wgsrv
 ```
 
-## Server Setup
+### Requirements
 
-Create a network:
+- **Server:** Linux with the WireGuard kernel module, run as root.
+- **Linux client:** `wireguard-tools` for `wg-quick`.
+- **macOS client:** the WireGuard app (import the written config) or
+  `wireguard-tools` from Homebrew.
+
+## Server
+
+### Create A Network
 
 ```sh
 sudo wgsrv network add wg0 --ipv4 10.23.0.0/24 --ipv6 fd23::/64 51820
 ```
 
-This creates the WireGuard interface, generates the server key, and writes the
-network to the configuration file. The server uses the first address of each
-range, here `10.23.0.1` and `fd23::1`. Use `--mtu` to change the default MTU of
-1280.
+This creates the interface `wg0`, generates the server key and brings the
+network up. The server takes the first address of each range, here `10.23.0.1`
+and `fd23::1`. Clients get the following addresses. `--mtu` changes the default
+MTU of 1280.
 
-Bring networks up or down, all of them or a single one:
+### Firewall
+
+Open these ports on the server:
+
+- the WireGuard port of each network, here UDP `51820`
+- TCP `52001` while `wgsrv peer register` waits for a client
+
+### Forwarding
+
+Clients route the whole network range through the tunnel. They reach the server
+right away. To let clients reach each other, enable forwarding on the server:
 
 ```sh
-sudo wgsrv network up
-sudo wgsrv network down wg0
+sudo sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 ```
 
-List or inspect networks:
+`wgsrv` does not set up NAT or route internet traffic.
+
+### Start At Boot
+
+The networks live only in the kernel until the next reboot. The included
+`wgsrv.service` brings them up at boot and down at shutdown:
 
 ```sh
-sudo wgsrv network list
-sudo wgsrv network show wg0
+sudo install -m 644 wgsrv.service /etc/systemd/system/wgsrv.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now wgsrv.service
 ```
 
-`network show` prints the private key, so treat its output accordingly.
+## Clients
 
-## Register A Client
+### Register A Client
 
-On the server, start a registration for the network:
+Start the registration on the server. It prints the matching client command
+and waits for a valid request:
 
 ```sh
 sudo wgsrv peer register wg0
 ```
 
-It listens on `0.0.0.0:52001` until a valid request arrives. Use `--listen` to
-choose another address.
-
-On the client, run:
+Then register on the client:
 
 ```sh
-sudo wgsrv client register vpn.example.org laptop --output /etc/wireguard/wg0.conf --enable --restart
+sudo wgsrv client register vpn.example.org laptop \
+    --output /etc/wireguard/wg0.conf --enable --restart
 ```
 
-The server prints this command with the matching network name when it starts
-waiting.
+1. The client generates its keys and sends its name and public key.
+2. The server shows the request and the addresses it will assign. Confirm with
+   `y`.
+3. Both sides print a verification code such as `4F2A-91C3-0B7E`. Confirm on
+   the client that the codes match.
+4. The client writes the `wg-quick` config with mode `600`.
 
-The client generates its keys and sends its name and public key. The server
-shows the request and asks you to confirm it. The client then receives its
-addresses and the server's public key and writes a `wg-quick` config with mode
-`600`. `--enable` enables the matching `wg-quick@wg0.service` so the tunnel
-comes up at boot, `--restart` restarts it now. Without
-`--output`, the client prints the config instead. Add `--keepalive` for clients
-behind NAT.
+| Client option | Effect |
+|---|---|
+| `--output FILE` | write the config to `FILE` instead of printing it |
+| `--enable` | enable `wg-quick@<name>.service` so the tunnel starts at boot |
+| `--restart` | restart `wg-quick@<name>.service` now |
+| `--keepalive` | send keepalives every 25 seconds, for clients behind NAT |
+| `--manual` | exchange copy-and-paste blocks instead of connecting |
 
-Both sides print a short verification code such as `4F2A-91C3-0B7E`. The client
-only writes its config after you confirm that the server shows the same code.
-A mismatch means someone tampered with the connection: remove the peer with
-`wgsrv peer delete`.
+`--enable` and `--restart` need Linux and an output file in `/etc/wireguard`.
+The server address may include a port, such as `vpn.example.org:4000` or
+`[2001:db8::1]:4000`.
 
-The registration connection is not encrypted, so the preshared key never
-crosses it. The client sends an ML-KEM-768 public key, the server answers with a
-ciphertext, and both sides derive the preshared key from the shared secret
-inside it. To register a peer without a preshared key, pass
-`--no-preshared-key` on the server.
-
-The server argument of the client may include a port, for example
-`vpn.example.org:52001` or `[2001:db8::1]:52001`.
+| Server option | Effect |
+|---|---|
+| `--listen ADDR` | accept the client on `ADDR` instead of `0.0.0.0:52001` |
+| `--manual` | exchange copy-and-paste blocks instead of listening |
+| `--replace PEER` | let the existing peer `PEER` register new keys |
+| `--no-preshared-key` | register the peer without a preshared key |
 
 ### Without A Direct Connection
 
-If the client cannot reach the registration port, use manual mode on both
-sides:
+If the client cannot reach TCP port 52001, use `--manual` on both sides:
 
 ```sh
 sudo wgsrv peer register wg0 --manual
-wgsrv client register vpn.example.org laptop --manual
+wgsrv client register vpn.example.org laptop --manual --output wg0.conf
 ```
 
 The client prints a request block. Paste it on the server, which answers with a
@@ -128,11 +166,10 @@ response block to paste back on the client. The blocks carry the same messages
 as the TCP connection, so manual mode is just as safe and never shows the
 preshared key.
 
-### Replacing Keys
+### Replace Keys
 
-To give an existing peer new keys, for example on a new device or to add a
-preshared key to a peer registered with wgsrv 0.3, start the registration with
-`--replace` and the peer's name, then register the client under that name:
+To move a peer to a new device, or to give a peer from wgsrv 0.3 a preshared
+key, let it register again under its name:
 
 ```sh
 sudo wgsrv peer register wg0 --replace laptop
@@ -143,66 +180,112 @@ apply the new keys, the old ones stay in place. Once the server has sent its
 response, the old keys no longer work, so run the client over a connection that
 does not use the tunnel of the peer you are replacing.
 
-### Managing Peers
+## Day-To-Day Commands
 
-```sh
-sudo wgsrv peer list wg0
-sudo wgsrv peer show wg0 laptop
-sudo wgsrv peer delete wg0 laptop
-```
+| Command | Purpose |
+|---|---|
+| `wgsrv network list` | list networks (alias `ls`) |
+| `wgsrv network show wg0` | show a network, including its private key |
+| `wgsrv network up [wg0]` | bring one or all networks up |
+| `wgsrv network down [wg0]` | bring one or all networks down |
+| `wgsrv network delete wg0` | delete a network and its interface (alias `rm`) |
+| `wgsrv peer list wg0` | list peers with last handshake and traffic (alias `ls`) |
+| `wgsrv peer show wg0 laptop` | show a peer, including its preshared key |
+| `wgsrv peer delete wg0 laptop` | remove a peer (alias `rm`) |
+| `wgsrv completions bash` | print shell completions for bash, zsh, fish, elvish or powershell |
 
-## systemd
+Server commands need root. `wgsrv --help` and `wgsrv <command> --help` describe
+every option.
 
-The repository includes `wgsrv.service`, a oneshot unit that brings all
-configured networks up on start and down on stop.
+## How It Works
 
-```sh
-sudo install -m 644 wgsrv.service /etc/systemd/system/wgsrv.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now wgsrv.service
-```
+The registration connection is plain TCP. The preshared key never crosses it:
 
-## Shell Completions
+1. The client sends its name, its WireGuard public key and a fresh ML-KEM-768
+   public key.
+2. The server encapsulates a shared secret against the ML-KEM key and sends
+   back the ciphertext together with the addresses, its public key and the port.
+3. Both sides derive the preshared key with SHA-256 from the shared secret and
+   a hash over both messages.
+4. The verification code is the first 48 bits of that hash.
 
-```sh
-wgsrv completions bash | sudo tee /etc/bash_completion.d/wgsrv
-```
+What this protects:
 
-`zsh`, `fish`, `elvish` and `powershell` work the same way.
+- **Recorded traffic:** WireGuard mixes the preshared key into every handshake.
+  Someone who records the registration and the tunnel today cannot decrypt it
+  later, even with a quantum computer that breaks Curve25519.
+- **Tampering during registration:** an attacker in the middle produces
+  different messages on each side, so the verification codes differ. That is
+  why the client asks you to compare them.
+
+Limits:
+
+- The verification code only helps if you compare it. Without the comparison, an
+  active attacker can register in place of the client.
+- `wgsrv peer register` accepts any client that can reach its port while it
+  waits. You see and confirm every request, but keep the waiting time short or
+  restrict access with `--listen` or the firewall.
+- The ML-KEM implementation comes from the
+  [`ml-kem`](https://crates.io/crates/ml-kem) crate, which has not been
+  independently audited.
 
 ## Configuration File
 
-The configuration is a TOML file, by default `/etc/wireguard/wgsrv.toml`. It
-contains the networks, the server private keys and the keys and addresses of
-all peers. `wgsrv` writes it with mode `600`. Back it up like any other
-WireGuard server configuration.
+The server keeps everything in `/etc/wireguard/wgsrv.toml`. Use `--config` to
+choose another file.
+
+```toml
+[networks.wg0]
+ipv4 = "10.23.0.0/24"
+ipv6 = "fd23::/64"
+port = 51820
+mtu = 1280
+private_key = "<base64>"
+
+[networks.wg0.peers.laptop]
+public_key = "<base64>"
+preshared_key = "<base64>"
+ipv4 = "10.23.0.2"
+ipv6 = "fd23::2"
+```
+
+`wgsrv` locks the file while changing it and writes it with mode `600`. It
+contains every private and preshared key of the server, so back it up like any
+other secret.
 
 ## Upgrading From 0.3
 
-Version 0.4 replaces `register-client.sh` with `wgsrv client` and the JSON
-settings with TOML. Convert existing settings once:
+Version 0.4 replaces `scripts/register-client.sh` with `wgsrv client` and the
+JSON settings with TOML. After installing 0.4 on the server, convert the
+settings before the next `network up` or reboot:
 
 ```sh
 sudo wgsrv migrate
+sudo wgsrv network list
 ```
 
-This reads `/etc/wireguard/wgsrv.json` and writes `/etc/wireguard/wgsrv.toml`.
-Existing peers keep their addresses and keys. Delete the JSON file once you
-have checked the result. Clients that registered earlier keep working, but new
-registrations need `wgsrv` 0.4 on the client. Peers registered without a
-preshared key can get one with `--replace`.
+`migrate` reads `/etc/wireguard/wgsrv.json` and writes
+`/etc/wireguard/wgsrv.toml`. Peers keep their addresses and keys, and their
+clients keep working. Delete the JSON file once the list looks right. New
+registrations need `wgsrv` 0.4 on the client. Use `--replace` to give old peers
+a preshared key.
 
 ## Development
 
-`cargo test` runs on Linux and macOS. `tests/e2e.sh` registers clients against
-a real WireGuard interface and checks the tunnel. It needs Linux, root,
-`wireguard-tools`, `iputils-ping` and `netcat-openbsd`:
-
 ```sh
-cargo build
-sudo BIN=target/debug/wgsrv tests/e2e.sh
+cargo test
+cargo build && sudo BIN=target/debug/wgsrv tests/e2e.sh
 ```
+
+`cargo test` runs on Linux and macOS and covers the registration end to end in
+one process. `tests/e2e.sh` needs Linux, root, `wireguard-tools`,
+`iputils-ping` and `netcat-openbsd`. It registers clients against a real
+WireGuard interface, brings up their tunnels from a separate network namespace
+and checks that a wrong preshared key blocks the tunnel.
 
 ## License
 
-MIT. See `LICENSE`.
+MIT, see `LICENSE`. The release binaries are statically linked and include
+[`wireguard-control`](https://crates.io/crates/wireguard-control), which is
+licensed under LGPL-2.1-or-later. Its source and the source of `wgsrv` are
+public, so you can rebuild the binaries with modified versions.
