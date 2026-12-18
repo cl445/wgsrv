@@ -21,6 +21,7 @@ pub struct Registrar<'a> {
     pub wireguard: &'a dyn WireGuard,
     pub network: &'a str,
     pub preshared_key: bool,
+    pub replace: bool,
 }
 
 pub struct Pending {
@@ -29,23 +30,35 @@ pub struct Pending {
     kem_key: Vec<u8>,
     ipv4: Ipv4Addr,
     ipv6: Ipv6Addr,
+    replaces: Option<Peer>,
 }
 
 impl Pending {
     pub fn question(&self) -> String {
-        format!(
-            "Register peer {} with public key {} and addresses {} and {}?",
-            self.name,
-            self.public_key.to_base64(),
-            self.ipv4,
-            self.ipv6
-        )
+        match &self.replaces {
+            Some(old) => format!(
+                "Replace the keys of peer {} ({} -> {}), keeping addresses {} and {}?",
+                self.name,
+                old.public_key.to_base64(),
+                self.public_key.to_base64(),
+                self.ipv4,
+                self.ipv6
+            ),
+            None => format!(
+                "Register peer {} with public key {} and addresses {} and {}?",
+                self.name,
+                self.public_key.to_base64(),
+                self.ipv4,
+                self.ipv6
+            ),
+        }
     }
 }
 
 pub struct Registered {
     pub name: String,
-    pub public_key: Key,
+    pub peer: Peer,
+    pub replaced: Option<Peer>,
     pub response: Message,
     pub verification_code: String,
 }
@@ -54,14 +67,27 @@ impl Registrar<'_> {
     pub fn prepare(&self, request: Request) -> Result<Pending> {
         let config = self.store.load()?;
         let network = config.network(self.network)?;
-        network.check_new_peer(&request.name, &request.public_key)?;
-        let (ipv4, ipv6) = network.allocate_addresses()?;
+        let replaces = match network.peers.get(&request.name) {
+            Some(old) if self.replace => {
+                network.check_public_key_free(&request.public_key, Some(&request.name))?;
+                Some(old.clone())
+            }
+            _ => {
+                network.check_new_peer(&request.name, &request.public_key)?;
+                None
+            }
+        };
+        let (ipv4, ipv6) = match &replaces {
+            Some(old) => (old.ipv4, old.ipv6),
+            None => network.allocate_addresses()?,
+        };
         Ok(Pending {
             name: request.name,
             public_key: request.public_key,
             kem_key: request.kem_key,
             ipv4,
             ipv6,
+            replaces,
         })
     }
 
@@ -74,10 +100,21 @@ impl Registrar<'_> {
 
         let (response, transcript, peer) = self.store.update(|config| {
             let network = config.network_mut(self.network)?;
-            network.check_new_peer(&pending.name, &pending.public_key)?;
-            network
-                .check_addresses_free(pending.ipv4, pending.ipv6)
-                .map_err(|_| "Configuration changed during the registration, please retry")?;
+            let changed = || "Configuration changed during the registration, please retry";
+            match &pending.replaces {
+                Some(old) => {
+                    if network.peers.get(&pending.name) != Some(old) {
+                        return Err(changed().into());
+                    }
+                    network.check_public_key_free(&pending.public_key, Some(&pending.name))?;
+                }
+                None => {
+                    network.check_new_peer(&pending.name, &pending.public_key)?;
+                    network
+                        .check_addresses_free(pending.ipv4, pending.ipv6)
+                        .map_err(|_| changed())?;
+                }
+            }
             let response = Response::Accepted(Accepted {
                 address4: Ipv4Network::new(pending.ipv4, network.ipv4.prefix())?,
                 address6: Ipv6Network::new(pending.ipv6, network.ipv6.prefix())?,
@@ -104,29 +141,43 @@ impl Registrar<'_> {
             Ok((response, transcript, peer))
         })?;
 
-        if let Err(e) = self.wireguard.add_peer(self.network, &peer) {
-            self.forget(&pending.name)?;
-            return Err(e);
-        }
-        Ok(Registered {
+        let registered = Registered {
             name: pending.name,
-            public_key: pending.public_key,
+            peer,
+            replaced: pending.replaces,
             response,
             verification_code: verification_code(&transcript),
-        })
+        };
+        if let Err(e) = self.apply(&registered) {
+            self.rollback(&registered)?;
+            return Err(e);
+        }
+        Ok(registered)
+    }
+
+    fn apply(&self, registered: &Registered) -> Result<()> {
+        if let Some(old) = &registered.replaced {
+            self.wireguard.remove_peer(self.network, &old.public_key)?;
+        }
+        self.wireguard.add_peer(self.network, &registered.peer)
     }
 
     pub fn rollback(&self, registered: &Registered) -> Result<()> {
-        self.wireguard
-            .remove_peer(self.network, &registered.public_key)?;
-        self.forget(&registered.name)
-    }
-
-    fn forget(&self, name: &str) -> Result<()> {
+        let _ = self
+            .wireguard
+            .remove_peer(self.network, &registered.peer.public_key);
         self.store.update(|config| {
-            config.network_mut(self.network)?.peers.remove(name);
+            let peers = &mut config.network_mut(self.network)?.peers;
+            match &registered.replaced {
+                Some(old) => peers.insert(registered.name.clone(), old.clone()),
+                None => peers.remove(&registered.name),
+            };
             Ok(())
-        })
+        })?;
+        if let Some(old) = &registered.replaced {
+            self.wireguard.add_peer(self.network, old)?;
+        }
+        Ok(())
     }
 
     fn announce(&self, prompt: &mut dyn Prompt, registered: &Registered) {
@@ -293,6 +344,14 @@ mod tests {
                 wireguard: &self.wireguard,
                 network: "wg0",
                 preshared_key,
+                replace: false,
+            }
+        }
+
+        fn replacing_registrar(&self) -> Registrar<'_> {
+            Registrar {
+                replace: true,
+                ..self.registrar(true)
             }
         }
 
@@ -492,6 +551,108 @@ mod tests {
                 .map(Key::to_base64)
         );
         assert!(!block.contains("PresharedKey"));
+    }
+
+    fn register_directly(registrar: &Registrar, name: &str) -> (Registration, Key) {
+        let (pending, public_key) = client_request(name);
+        let prepared = registrar
+            .prepare(Request::from_message(pending.message()).unwrap())
+            .unwrap();
+        let registered = registrar.commit(prepared, pending.message()).unwrap();
+        (pending.finish(&registered.response).unwrap(), public_key)
+    }
+
+    fn legacy_peer_without_preshared_key(fixture: &Fixture) -> Key {
+        let public_key = Key::generate_private().get_public();
+        fixture
+            .store
+            .update(|config| {
+                let network = config.network_mut("wg0")?;
+                let (ipv4, ipv6) = network.allocate_addresses()?;
+                network.peers.insert(
+                    "laptop".to_string(),
+                    Peer {
+                        public_key: public_key.clone(),
+                        preshared_key: None,
+                        ipv4,
+                        ipv6,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        fixture
+            .wireguard
+            .add_peer("wg0", &fixture.network().peers["laptop"])
+            .unwrap();
+        public_key
+    }
+
+    #[test]
+    fn replace_gives_existing_peer_new_keys_and_preshared_key() {
+        let fixture = Fixture::new("replace");
+        let old_key = legacy_peer_without_preshared_key(&fixture);
+        let old_addresses = {
+            let peer = &fixture.network().peers["laptop"];
+            (peer.ipv4, peer.ipv6)
+        };
+
+        let (registration, new_key) = register_directly(&fixture.replacing_registrar(), "laptop");
+
+        let peer = &fixture.network().peers["laptop"];
+        assert!(peer.public_key == new_key);
+        assert_eq!((peer.ipv4, peer.ipv6), old_addresses);
+        assert!(registration.preshared_key.is_some());
+        assert!(!fixture.wireguard.contains(&old_key));
+        assert!(fixture.wireguard.contains(&new_key));
+        assert_eq!(fixture.network().peers.len(), 1);
+    }
+
+    #[test]
+    fn replace_restores_old_peer_when_kernel_fails() {
+        let fixture = Fixture::new("replace-kernel");
+        let old_key = legacy_peer_without_preshared_key(&fixture);
+        *fixture.wireguard.failing_adds.lock().unwrap() = 1;
+        let registrar = fixture.replacing_registrar();
+        let (pending, _) = client_request("laptop");
+        let prepared = registrar
+            .prepare(Request::from_message(pending.message()).unwrap())
+            .unwrap();
+
+        assert!(registrar.commit(prepared, pending.message()).is_err());
+
+        assert!(fixture.network().peers["laptop"].public_key == old_key);
+        assert!(fixture.wireguard.contains(&old_key));
+        assert_eq!(fixture.wireguard.len(), 1);
+    }
+
+    #[test]
+    fn existing_name_without_replace_is_rejected_with_hint() {
+        let fixture = Fixture::new("no-replace");
+        legacy_peer_without_preshared_key(&fixture);
+        let (pending, _) = client_request("laptop");
+
+        let error = fixture
+            .registrar(true)
+            .prepare(Request::from_message(pending.message()).unwrap())
+            .err()
+            .unwrap();
+
+        assert!(error.to_string().contains("--replace"));
+    }
+
+    #[test]
+    fn replace_rejects_public_key_of_another_peer() {
+        let fixture = Fixture::new("replace-foreign-key");
+        legacy_peer_without_preshared_key(&fixture);
+        let (_, other_key) = register_directly(&fixture.registrar(true), "desktop");
+        let request = Request {
+            name: "laptop".to_string(),
+            public_key: other_key,
+            kem_key: Vec::new(),
+        };
+
+        assert!(fixture.replacing_registrar().prepare(request).is_err());
     }
 
     #[test]

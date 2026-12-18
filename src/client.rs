@@ -158,6 +158,7 @@ pub struct Options {
     pub manual: bool,
     pub keepalive: bool,
     pub output: Option<PathBuf>,
+    pub enable: bool,
     pub restart: bool,
 }
 
@@ -208,8 +209,11 @@ pub fn register(options: &Options, prompt: &mut dyn Prompt) -> Result<()> {
             }
             write_private(path, &config)?;
             prompt.say(&format!("Wrote {}", path.display()));
+            if options.enable {
+                systemctl("enable", path)?;
+            }
             if options.restart {
-                restart_service(path)?;
+                systemctl("restart", path)?;
             }
         }
     }
@@ -259,14 +263,18 @@ pub fn wg_quick_service(path: &Path) -> Option<String> {
     Some(format!("wg-quick@{}.service", name))
 }
 
-fn restart_service(path: &Path) -> Result<()> {
-    let service = wg_quick_service(path)
-        .ok_or("--restart needs an output file like /etc/wireguard/wg0.conf")?;
+fn systemctl(action: &str, path: &Path) -> Result<()> {
+    let service = wg_quick_service(path).ok_or_else(|| {
+        format!(
+            "--{} needs an output file like /etc/wireguard/wg0.conf",
+            action
+        )
+    })?;
     let status = Command::new("systemctl")
-        .args(["restart", &service])
+        .args([action, &service])
         .status()?;
     if !status.success() {
-        return Err(format!("systemctl restart {} failed", service).into());
+        return Err(format!("systemctl {} {} failed", action, service).into());
     }
     Ok(())
 }

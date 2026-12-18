@@ -58,13 +58,31 @@ impl Config {
     pub fn network(&self, name: &str) -> Result<&Network> {
         self.networks
             .get(name)
-            .ok_or_else(|| format!("Unknown network {}", name).into())
+            .ok_or_else(|| unknown("network", name, self.networks.keys()))
     }
 
     pub fn network_mut(&mut self, name: &str) -> Result<&mut Network> {
-        self.networks
-            .get_mut(name)
-            .ok_or_else(|| format!("Unknown network {}", name).into())
+        let error = unknown("network", name, self.networks.keys());
+        self.networks.get_mut(name).ok_or(error)
+    }
+}
+
+fn unknown<'a>(
+    what: &str,
+    name: &str,
+    available: impl Iterator<Item = &'a String>,
+) -> crate::Error {
+    let available = available.map(String::as_str).collect::<Vec<_>>();
+    if available.is_empty() {
+        format!("Unknown {} {}, there are none yet", what, name).into()
+    } else {
+        format!(
+            "Unknown {} {}, available: {}",
+            what,
+            name,
+            available.join(", ")
+        )
+        .into()
     }
 }
 
@@ -83,6 +101,12 @@ impl Network {
             return Err("Network is too small for any peer".into());
         }
         Ok(network)
+    }
+
+    pub fn peer(&self, name: &str) -> Result<&Peer> {
+        self.peers
+            .get(name)
+            .ok_or_else(|| unknown("peer", name, self.peers.keys()))
     }
 
     pub fn public_key(&self) -> Key {
@@ -108,12 +132,20 @@ impl Network {
     pub fn check_new_peer(&self, name: &str, public_key: &Key) -> Result<()> {
         validate_name(name, MAX_NAME_LENGTH, "peer name")?;
         if self.peers.contains_key(name) {
-            return Err(format!("Peer {} is already registered", name).into());
+            return Err(format!(
+                "Peer {} is already registered, use --replace on the server to replace its keys",
+                name
+            )
+            .into());
         }
+        self.check_public_key_free(public_key, None)
+    }
+
+    pub fn check_public_key_free(&self, public_key: &Key, except: Option<&str>) -> Result<()> {
         if let Some((existing, _)) = self
             .peers
             .iter()
-            .find(|(_, peer)| peer.public_key == *public_key)
+            .find(|(name, peer)| peer.public_key == *public_key && Some(name.as_str()) != except)
         {
             return Err(format!("Public key is already registered as peer {}", existing).into());
         }
@@ -432,6 +464,45 @@ pub(crate) mod tests {
         }
         assert!(validate_interface_name("wg-office0").is_ok());
         assert!(validate_interface_name("wireguard-office").is_err());
+    }
+
+    #[test]
+    fn unknown_names_list_available_ones() {
+        let mut config = Config::default();
+
+        assert!(
+            config
+                .network("wg0")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("none yet")
+        );
+
+        let mut network = test_network();
+        network
+            .peers
+            .insert("laptop".to_string(), test_peer(&network));
+        config.networks.insert("wg0".to_string(), network);
+
+        assert!(
+            config
+                .network("wg1")
+                .err()
+                .unwrap()
+                .to_string()
+                .ends_with("available: wg0")
+        );
+        assert!(
+            config
+                .network("wg0")
+                .unwrap()
+                .peer("phone")
+                .err()
+                .unwrap()
+                .to_string()
+                .ends_with("available: laptop")
+        );
     }
 
     #[test]

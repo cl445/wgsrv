@@ -21,14 +21,26 @@ lives in `/etc/wireguard/wgsrv.toml` unless you pass another path with
 The same binary is server and client. The server commands (`network`, `peer`)
 need Linux and root. The client command (`client`) also runs on macOS.
 
-## Build
+## Install
+
+Download the archive for your platform from the
+[releases](https://github.com/cl445/wgsrv/releases), check it against its
+`.sha256` file and install the binary:
+
+```sh
+tar xzf wgsrv-v0.4.0-x86_64-unknown-linux-musl.tar.gz
+sudo install -m 755 wgsrv-v0.4.0-x86_64-unknown-linux-musl/wgsrv /usr/bin/wgsrv
+```
+
+The Linux binaries are statically linked and run on any distribution. Install
+the same version on the server and on every client.
+
+To build from source instead:
 
 ```sh
 cargo build --release
 sudo install -m 755 target/release/wgsrv /usr/bin/wgsrv
 ```
-
-Install the same version on the server and on every client.
 
 ## Server Setup
 
@@ -73,13 +85,17 @@ choose another address.
 On the client, run:
 
 ```sh
-sudo wgsrv client register vpn.example.org laptop --output /etc/wireguard/wg0.conf --restart
+sudo wgsrv client register vpn.example.org laptop --output /etc/wireguard/wg0.conf --enable --restart
 ```
+
+The server prints this command with the matching network name when it starts
+waiting.
 
 The client generates its keys and sends its name and public key. The server
 shows the request and asks you to confirm it. The client then receives its
 addresses and the server's public key and writes a `wg-quick` config with mode
-`600`. `--restart` restarts the matching `wg-quick@wg0.service`. Without
+`600`. `--enable` enables the matching `wg-quick@wg0.service` so the tunnel
+comes up at boot, `--restart` restarts it now. Without
 `--output`, the client prints the config instead. Add `--keepalive` for clients
 behind NAT.
 
@@ -112,6 +128,21 @@ response block to paste back on the client. The blocks carry the same messages
 as the TCP connection, so manual mode is just as safe and never shows the
 preshared key.
 
+### Replacing Keys
+
+To give an existing peer new keys, for example on a new device or to add a
+preshared key to a peer registered with wgsrv 0.3, start the registration with
+`--replace` and register the client under its existing name:
+
+```sh
+sudo wgsrv peer register wg0 --replace
+```
+
+The peer keeps its addresses. If the server cannot apply the new keys, the old
+ones stay in place. Once the server has sent its response, the old keys no
+longer work, so run the client over a connection that does not use the tunnel
+of the peer you are replacing.
+
 ### Managing Peers
 
 ```sh
@@ -130,6 +161,14 @@ sudo install -m 644 wgsrv.service /etc/systemd/system/wgsrv.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now wgsrv.service
 ```
+
+## Shell Completions
+
+```sh
+wgsrv completions bash | sudo tee /etc/bash_completion.d/wgsrv
+```
+
+`zsh`, `fish`, `elvish` and `powershell` work the same way.
 
 ## Configuration File
 
@@ -150,7 +189,8 @@ sudo wgsrv migrate
 This reads `/etc/wireguard/wgsrv.json` and writes `/etc/wireguard/wgsrv.toml`.
 Existing peers keep their addresses and keys. Delete the JSON file once you
 have checked the result. Clients that registered earlier keep working, but new
-registrations need `wgsrv` 0.4 on the client.
+registrations need `wgsrv` 0.4 on the client. Peers registered without a
+preshared key can get one with `--replace`.
 
 ## Development
 
