@@ -30,6 +30,12 @@ check() {
 }
 
 server() { "$BIN" --config "$CONFIG" "$@"; }
+tunnel() {
+    if ! ip netns exec wgsrv-client wg-quick "$1" "$WORK/wgc0.conf" >"$WORK/wg-quick.log" 2>&1; then
+        fail "wg-quick $1"
+        cat "$WORK/wg-quick.log"
+    fi
+}
 client() { ip netns exec wgsrv-client "$BIN" "$@"; }
 
 ip netns add wgsrv-client
@@ -67,16 +73,16 @@ kernel_psk=$(wg show wg-e2e preshared-keys | awk -v key="$client_pub" '$1 == key
 check "preshared key matches kernel" test -n "$client_psk" -a "$client_psk" = "$kernel_psk"
 
 cp "$WORK/laptop.conf" "$WORK/wgc0.conf"
-ip netns exec wgsrv-client wg-quick up "$WORK/wgc0.conf" >/dev/null 2>&1
+tunnel up
 check "tunnel works over IPv4" bash -c "ip netns exec wgsrv-client ping -c 1 -W 3 10.77.0.1 >/dev/null"
 check "tunnel works over IPv6" bash -c "ip netns exec wgsrv-client ping -c 1 -W 3 fd77::1 >/dev/null"
 check "handshake used the preshared key" bash -c "wg show wg-e2e latest-handshakes | awk -v key='$client_pub' '\$1 == key && \$2 > 0' | grep -q ."
-ip netns exec wgsrv-client wg-quick down "$WORK/wgc0.conf" >/dev/null 2>&1
+tunnel down
 
 sed "s|^PresharedKey = .*|PresharedKey = $(wg genpsk)|" "$WORK/laptop.conf" >"$WORK/wgc0.conf"
-ip netns exec wgsrv-client wg-quick up "$WORK/wgc0.conf" >/dev/null 2>&1
+tunnel up
 check "wrong preshared key blocks the tunnel" bash -c "! ip netns exec wgsrv-client ping -c 1 -W 3 10.77.0.1 >/dev/null"
-ip netns exec wgsrv-client wg-quick down "$WORK/wgc0.conf" >/dev/null 2>&1
+tunnel down
 
 register desktop y --no-preshared-key
 check "--no-preshared-key omits key" bash -c "! grep -q PresharedKey '$WORK/desktop.conf'"
